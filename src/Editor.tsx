@@ -1,0 +1,349 @@
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import type { Api } from "./api";
+import type { Generation, JobState } from "./types";
+import { JobTile } from "./StudioView";
+import { MAX_AREA, SIDE_MAX } from "./limits";
+
+interface Props {
+  api: Api;
+  generation: Generation;
+  generations: Generation[];
+  jobs: JobState[];
+  onOpen: (g: Generation) => void;
+  onClose: () => void;
+  onDelete: (g: Generation) => Promise<void>;
+  onFavorite: (g: Generation) => Promise<void>;
+  onUseAsReference: (g: Generation) => void;
+  /** A new image that did not come from a job: add it to the library and open it. */
+  onCreated: (g: Generation) => void;
+  onDismissJob: (id: string) => void;
+  /** Largest image in pixels this Mac can edit at full size. null: no limit. */
+  maxEditPixels: number | null;
+  say: (kind: "ok" | "error", text: string) => void;
+}
+
+/** What an edit applies to: the whole image, or a part selected with a box or a brush. */
+type Tool = "whole" | "box" | "brush";
+
+// Instructions that worked on the real model for one selected part. `|` marks
+// where the cursor goes.
+const PART_ACTIONS: { label: string; title: string; text: string }[] = [
+  {
+    label: "Change text",
+    title: "Replace or correct the text in the selection. Select one sentence or a few words at a time.",
+    text: 'Erase all the text in the selected area and write this exact text there instead: "|" Same font, size and colour. Keep everything else the same.',
+  },
+  {
+    label: "Remove",
+    title: "Take what is selected out of the picture. Select its shadow or reflection with it.",
+    text: "Remove the object in the selected area and show the background behind it. Keep everything else the same.|",
+  },
+  {
+    label: "Sharpen",
+    title: "Redraw the selection with more detail, for a soft or upscaled part",
+    text: "Redraw the selected area sharper, in high resolution, with clean edges and crisp, legible text. Keep the content, layout, text and colours exactly the same.|",
+  },
+];
+
+export default function Editor(p: Props) {
+  const { api, generation: g } = p;
+  const [instruction, setInstruction] = useState("");
+  const [tool, setTool] = useState<Tool>("whole");
+  const [painted, setPainted] = useState(false);
+  const paper = useRef<HTMLCanvasElement>(null);
+  const drag = useRef<{ x: number; y: number } | null>(null);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const [snapback, setSnapback] = useState(true);
+  const [tries, setTries] = useState(1);
+  const [busy, setBusy] = useState(false);
+  const [split, setSplit] = useState(100);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [chain, setChain] = useState<Generation[]>([g]);
+
+  // Library changes (a finished edit, a delete) can change the chain.
+  const libraryKey = p.generations.length;
+  useEffect(() => {
+    let dead = false;
+    api.lineage(g.id).then((c) => !dead && setChain(c.length ? c : [g])).catch(() => {});
+    return () => {
+      dead = true;
+    };
+  }, [api, g, libraryKey]);
+
+  const parent = useMemo(() => p.generations.find((x) => x.id === g.parent_id) ?? null, [p.generations, g.parent_id]);
+  const branches = useMemo(() => p.generations.filter((x) => x.parent_id === g.id).reverse(), [p.generations, g.id]);
+  // Other edits of the image this one was made from: the other tries, for one.
+  const versions = useMemo(
+    () => (g.parent_id ? p.generations.filter((x) => x.parent_id === g.parent_id && x.id !== g.id).reverse() : []),
+    [p.generations, g.parent_id, g.id],
+  );
+  const pendingOn = (id: string | null) => p.jobs.filter((j) => id !== null && j.parent_id === id && j.status !== "done" && j.status !== "cancelled");
+
+  // A finished edit opens by itself, but only for someone who is waiting for
+  // it: not over an instruction being typed or a part being selected, which
+  // opening another image would throw away. It is listed at the left either way.
+  const awaited = useRef(new Set<string>());
+  useEffect(() => {
+    const done = p.generations.filter((x) => awaited.current.delete(x.id));
+    if (done.length > 0 && !instruction.trim() && !painted) p.onOpen(done[done.length - 1]);
+  }, [p.generations]);
+
+  // The selection is painted on a canvas over the image, at up to 1024 px.
+  // The core scales it to the image, so the canvas need not match it.
+  const paperScale = Math.min(1, 1024 / Math.max(g.width, g.height));
+  const paperWidth = Math.round(g.width * paperScale);
+  const paperHeight = Math.round(g.height * paperScale);
+  const selecting = tool !== "whole";
+
+  const choose = (next: Tool) => {
+    if (next === "whole") setPainted(false); // the canvas goes, and the selection with it
+    setTool(next);
+  };
+
+  // Where on the canvas a pointer is, whatever size the image is shown at.
+  const at = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const canvas = e.currentTarget;
+    const shown = canvas.getBoundingClientRect();
+    const fit = Math.min(shown.width / canvas.width, shown.height / canvas.height);
+    return {
+      x: (e.clientX - shown.left - (shown.width - canvas.width * fit) / 2) / fit,
+      y: (e.clientY - shown.top - (shown.height - canvas.height * fit) / 2) / fit,
+    };
+  };
+
+  const paint = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const ctx = e.currentTarget.getContext("2d");
+    const from = drag.current;
+    if (!ctx || !from) return;
+    const to = at(e);
+    ctx.fillStyle = ctx.strokeStyle = "#c8ff4d";
+    if (tool === "box") {
+      // A new box replaces the selection.
+      ctx.clearRect(0, 0, paperWidth, paperHeight);
+      ctx.fillRect(Math.min(from.x, to.x), Math.min(from.y, to.y), Math.abs(to.x - from.x), Math.abs(to.y - from.y));
+      setPainted(Math.abs(to.x - from.x) >= 2 && Math.abs(to.y - from.y) >= 2);
+    } else {
+      // Brush strokes add to it.
+      ctx.lineWidth = Math.max(paperWidth, paperHeight) / 28;
+      ctx.lineCap = ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+      drag.current = to;
+      setPainted(true);
+    }
+  };
+
+  const selection = () =>
+    new Promise<number[] | undefined>((resolve) => {
+      const canvas = paper.current;
+      if (!selecting || !canvas) return resolve(undefined);
+      canvas.toBlob((blob) => {
+        if (!blob) return resolve(undefined);
+        void blob.arrayBuffer().then((bytes) => resolve(Array.from(new Uint8Array(bytes))));
+      }, "image/png");
+    });
+
+  const fillIn = (text: string) => {
+    const cursor = text.indexOf("|");
+    setInstruction(text.replace("|", ""));
+    requestAnimationFrame(() => {
+      box.current?.focus();
+      box.current?.setSelectionRange(cursor, cursor);
+    });
+  };
+
+  const apply = async () => {
+    if (!instruction.trim() || busy) return;
+    if (selecting && !painted) return p.say("error", "Select the part to change first: drag over it on the image.");
+    setBusy(true);
+    try {
+      const jobs = await api.generate({ prompt: instruction, parent_id: g.id, snapback, count: tries, selection: await selection() });
+      jobs.forEach((j) => awaited.current.add(j.id));
+      setInstruction("");
+    } catch (e) {
+      p.say("error", String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const upscale = async () => {
+    setBusy(true);
+    try {
+      p.onCreated(await api.upscale(g.id));
+    } catch (e) {
+      p.say("error", String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  // The model draws text badly below a certain size in pixels; twice the pixels give it room.
+  const canUpscale = Math.max(g.width, g.height) * 2 <= SIDE_MAX && g.width * g.height * 4 <= MAX_AREA;
+
+  const showCompare = parent !== null && parent.width === g.width && parent.height === g.height;
+
+  return (
+    <div className="editor">
+      <aside className="history">
+        <button className="ghost back" onClick={p.onClose}>← Library</button>
+        <div className="side-label">Edit chain</div>
+        {chain.map((step, i) => (
+          <button key={step.id} className={step.id === g.id ? "step on" : "step"} onClick={() => p.onOpen(step)} title={step.prompt}>
+            <img src={api.fileUrl(step.thumb || step.path)} alt="" />
+            <span>{i === 0 ? (step.kind === "import" ? "Imported" : "Original") : step.kind === "upscale" ? "Upscaled 2×" : `Edit ${i}`}</span>
+          </button>
+        ))}
+        {[
+          { label: "Other versions", of: g.parent_id, images: versions },
+          { label: "Edits from here", of: g.id, images: branches },
+        ].map((list) => {
+          const jobs = pendingOn(list.of);
+          return (
+            <Fragment key={list.label}>
+              {list.images.length + jobs.length > 0 && <div className="side-label">{list.label}</div>}
+              {list.images.map((b) => (
+                <button key={b.id} className="step" onClick={() => p.onOpen(b)} title={b.prompt}>
+                  <img src={api.fileUrl(b.thumb || b.path)} alt="" />
+                  <span>{b.prompt}</span>
+                </button>
+              ))}
+              {jobs.map((job) => (
+                <JobTile key={job.id} job={job} onCancel={() => api.cancelJob(job.id)} onDismiss={() => p.onDismissJob(job.id)} />
+              ))}
+            </Fragment>
+          );
+        })}
+      </aside>
+
+      <section className="stage">
+        <div className="canvas">
+          <div className="frame" style={{ aspectRatio: `${g.width} / ${g.height}` }}>
+            <img src={api.fileUrl(g.path)} alt={g.prompt} />
+            {showCompare && parent && split < 100 && (
+              <>
+                <img className="before" src={api.fileUrl(parent.path)} alt="Before" style={{ clipPath: `inset(0 0 0 ${split}%)` }} />
+                <div className="split-line" style={{ left: `${split}%` }} />
+              </>
+            )}
+            {selecting && (
+              <canvas
+                ref={paper}
+                className="selection"
+                width={paperWidth}
+                height={paperHeight}
+                aria-label="Selected part of the image"
+                onPointerDown={(e) => {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  drag.current = at(e);
+                  paint(e);
+                }}
+                onPointerMove={paint}
+                onPointerUp={() => (drag.current = null)}
+                onPointerCancel={() => (drag.current = null)}
+              />
+            )}
+          </div>
+        </div>
+        {showCompare && (
+          <div className="compare">
+            <span className="muted">After</span>
+            <input type="range" min={0} max={100} value={split} onChange={(e) => setSplit(Number(e.target.value))} aria-label="Compare with the image before this edit" />
+            <span className="muted">Before</span>
+          </div>
+        )}
+        <div className="composer edit">
+          <div className="composer-row">
+            <div className="seg" role="group" aria-label="What the edit applies to">
+              <button className={tool === "whole" ? "on" : ""} onClick={() => choose("whole")}>Whole image</button>
+              <button className={tool === "box" ? "on" : ""} onClick={() => choose("box")} title="Drag a box around the part to change">Select a part</button>
+              <button className={tool === "brush" ? "on" : ""} onClick={() => choose("brush")} title="Paint over the part to change">Paint a part</button>
+            </div>
+            {selecting &&
+              PART_ACTIONS.map((a) => (
+                <button key={a.label} className="chip" title={a.title} onClick={() => fillIn(a.text)}>{a.label}</button>
+              ))}
+          </div>
+          <div className="muted hint">
+            {!selecting
+              ? "Small text or one detail to fix? Select that part: it is redrawn enlarged, and nothing else changes. To replace text, quote the old text and the new."
+              : painted
+                ? "Only the selected part changes. The less you select, the larger it is redrawn: fix a long line of small text one sentence at a time."
+                : tool === "box" ? "Drag a box around the part to change." : "Paint over the part to change."}
+          </div>
+          <textarea
+            ref={box}
+            value={instruction}
+            rows={2}
+            placeholder={
+              selecting
+                ? 'Describe the change to the selected part. Example: change the text to read exactly: "Not for human use."'
+                : "Describe one change. Example: make the cup glossy cobalt blue, keep everything else the same"
+            }
+            onChange={(e) => setInstruction(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void apply();
+            }}
+          />
+          <div className="composer-row">
+            {!selecting && (
+              <label className="check" title="Restore every pixel the edit did not change, so repeated edits do not drift">
+                <input type="checkbox" checked={snapback} onChange={(e) => setSnapback(e.target.checked)} />
+                Keep untouched pixels (snapback)
+              </label>
+            )}
+            {!selecting && p.maxEditPixels !== null && g.width * g.height > p.maxEditPixels && (
+              <span className="muted">Larger than this Mac can edit at full size: the edit is made on a scaled-down copy. A selected part is edited at full detail.</span>
+            )}
+            <div className="grow" />
+            <div className="seg chip-seg" role="group" aria-label="Number of tries" title="The model does not always follow an instruction. Several tries give several results to choose from.">
+              {[1, 2, 4].map((n) => (
+                <button key={n} className={tries === n ? "on" : ""} onClick={() => setTries(n)}>{n}×</button>
+              ))}
+            </div>
+            <button className="primary" disabled={!instruction.trim() || busy} onClick={apply} title="⌘ Enter">{selecting ? "Apply to selection" : "Apply edit"}</button>
+          </div>
+        </div>
+      </section>
+
+      <aside className="details">
+        <div className="side-label">{g.kind === "edit" ? "Instruction" : g.kind === "import" ? "File" : g.kind === "upscale" ? "Upscale" : "Prompt"}</div>
+        <p className="prompt-text">{g.prompt}</p>
+        <dl>
+          <dt>Size</dt><dd>{g.width} × {g.height}</dd>
+          {g.steps > 0 && (<><dt>Seed</dt><dd>{g.seed}</dd></>)}
+          {g.steps > 0 && (<><dt>Steps</dt><dd>{g.steps}</dd></>)}
+          {g.model && (<><dt>Build</dt><dd>{g.model}</dd></>)}
+          {g.seconds > 0 && (<><dt>Time</dt><dd>{g.seconds.toFixed(1)} s</dd></>)}
+          {g.kind === "edit" && (<><dt>Snapback</dt><dd>{g.snapback ? "On" : "Off"}</dd></>)}
+        </dl>
+        <div className="actions">
+          <button className="ghost" onClick={() => p.onFavorite(g)}>{g.favorite ? "★ Favorited" : "☆ Favorite"}</button>
+          <button className="ghost" onClick={() => p.onUseAsReference(g)}>Use as reference</button>
+          {canUpscale && (
+            <button
+              className="ghost"
+              disabled={busy}
+              onClick={upscale}
+              title="Doubles the pixel size without changing the picture. Then select small text and use Change text: with twice the pixels it comes out readable."
+            >
+              Upscale 2× for small text
+            </button>
+          )}
+          <button className="ghost" onClick={() => navigator.clipboard?.writeText(g.prompt).then(() => p.say("ok", "Prompt copied"))}>Copy prompt</button>
+          <button className="ghost" onClick={() => api.reveal(g.id).catch((e) => p.say("error", String(e)))}>Show in Finder</button>
+          {confirmDelete ? (
+            <div className="confirm">
+              <span>Delete this image?</span>
+              <button className="danger" onClick={() => p.onDelete(g)}>Delete</button>
+              <button className="ghost" onClick={() => setConfirmDelete(false)}>Keep</button>
+            </div>
+          ) : (
+            <button className="ghost danger-text" onClick={() => setConfirmDelete(true)}>Delete</button>
+          )}
+        </div>
+      </aside>
+    </div>
+  );
+}

@@ -1,0 +1,272 @@
+# Local Studio
+
+A Mac desktop app for running **Ideogram 4.6 Dev** locally: an LM Studio style model
+manager plus a create and edit studio. No node graph.
+
+- **Shell:** Tauri 2 (Rust) with a React + TypeScript interface
+- **Core:** `crates/studio-core` (Rust): validation, job queue, engine client, snapback, SQLite library
+- **Engine:** Apple MLX through [mflux](https://github.com/felix-ab/mflux/tree/ideogram-4.6), run as a
+  supervised Python worker (`worker/worker.py`) that the app starts, watches and restarts.
+  The worker loads weights from a local folder with the network switched off; only engine
+  setup and model downloads go online.
+
+## Run it
+
+```bash
+./scripts/setup.sh     # checks Xcode tools, Rust, Node, uv; installs JS packages
+npm run app            # first build takes a few minutes
+```
+
+Then, in the app:
+
+1. **Models → Set up engine.** Creates a private Python environment in
+   `~/Library/Application Support/com.localstudio.desktop/venv` and installs the engine into it:
+   82 pinned, hash-checked packages (`worker/engine-requirements.txt`), then mflux at its pinned commit.
+   `./scripts/setup.sh --engine` does the same from the terminal.
+2. **Models → Download** a build. On a 64 GB Mac use **8-bit** (18.8 GB). The download is
+   pinned to one revision of the repo, takes only weights (safetensors), configs and the
+   tokenizer, and every file's hash is checked before the build counts as installed.
+   If Hugging Face refuses (the BF16 build is gated), open the repo page, accept the license,
+   and run `<venv>/bin/hf auth login` once.
+3. **Studio → describe an image → Generate.** Open any result to edit it.
+
+To try the interface without a model: `npm run app:fake` (placeholder images, same code paths).
+
+## What works in this first cut
+
+| Area | State |
+| --- | --- |
+| Text to image, sizes 1K / 2K / 4K, 9 aspect ratios, seed, 1 / 2 / 4 images | Built. Sizes this Mac's memory cannot hold are disabled (4K is estimated at about 147 GiB) |
+| Edit an image by instruction; results link into an edit chain | Built. A source too large for this Mac's memory is edited as a scaled-down copy |
+| Snapback (restore pixels the edit did not change) | Built: the engine's own pass (Ideogram's). The Rust pass now only serves the placeholder engine |
+| Edit one selected part: drag a box or paint over it, then say what to change | Built. See "Editing a part" below. No pixel outside the selection changes; about 45 s for a part up to about a megapixel, whatever the image's size |
+| One-click instructions for a selection: Change text, Remove, Sharpen | Built |
+| 1, 2 or 4 tries of an edit | Built. Tries differ by seed. The first to finish opens, unless an instruction is being typed or a part is selected; each lists the others under "Other versions" |
+| Upscale 2x for small text | Built. Resamples the picture (nothing in it changes), so text fixed afterwards keeps twice the pixels |
+| Before / after compare slider, edit chain strip, branches, other versions of the same step | Built |
+| Reference images with a live token meter; automatic scale-down to the 20,480 token budget | Built. Chips are numbered the way a prompt refers to them ("image 1", "image 2"). A reference is read at the size of the picture being made (at least a megapixel), which is what makes this fast |
+| Job queue with step progress and cancel | Built. Cancel takes about 0.2 s; the next job reloads the model (about 3 s) |
+| Library: favorites, delete, show in Finder, full recipe per image | Built. The gallery sets pictures of any shape in rows that fill the window, uncropped and in order (`src/justify.ts`); the star on a tile marks a favorite without opening it |
+| Model manager: RAM fit, pinned and verified download with progress, switch build, low memory mode, unload | Built |
+| Drag image files onto the window to import them as references | Built. Imports apply the camera's rotation and flatten transparency onto white |
+
+Not built: expanding a picture beyond its edges (tried once by padding it with grey and asking
+the model to continue the scene; it left the grey as it was), transparent backgrounds and layers
+(the open model has neither), magic prompt (it needs Ideogram's vision-language adapter, which
+this mflux build does not carry), a JSON layout builder (a JSON caption typed or pasted into the
+prompt box works as it is), presets and brand kits, LoRA loading, signed installer.
+
+## Editing a part
+
+Ideogram 4.6 Dev edits by instruction and takes no mask. Two things follow from that, and both
+showed in real use: it cannot be told *which* line of text or which object is meant, and it
+redraws the whole picture, so text that was right can come back wrong. Small text suffers
+most: below roughly 20 px of letter height the model does not hold a spelling.
+
+So when a part is selected in the editor (**Select a part** drags a box, **Paint a part**
+brushes over it), the app does the pointing and the keeping itself:
+
+1. It cuts a patch around the selection and enlarges it, up to 4x, towards one megapixel.
+   The less is selected, the larger it is drawn.
+2. It draws a red rectangle around the selection on that patch and tells the model that this
+   is "the selected area" and the only thing to edit. This is what makes an instruction hit
+   the right line or object.
+3. The model edits the patch (about 45 s on an M5 Max; a selection larger than a megapixel
+   on a 2K image takes longer, 105 to 117 s for 1.8 MP).
+4. The patch goes back through the selection only: its overall colour shift is taken out,
+   pixels the edit did not really change keep their original values, and the edge is
+   feathered. Nothing outside the selection changes, and the rectangle never reaches the image.
+
+The three buttons fill in instructions whose wording was chosen by trying alternatives on the
+real model (`imageops::region_prompt` and `PART_ACTIONS` in `src/Editor.tsx` say what lost):
+
+- **Change text**: `Erase all the text in the selected area and write this exact text there
+  instead: "..."`. "Replace the text with" kept one of two headline lines in half the tries.
+- **Remove**: `Remove the object in the selected area and show the background behind it.`
+  Select the object's shadow or reflection with it: nothing outside the selection changes,
+  so a shadow left outside stays. Lines of text went every time (3 of 3); objects in a
+  photograph went in 6 of 8 tries (a ball, a boat), so ask for two tries.
+- **Sharpen**: redraws a soft part crisply and keeps what it says.
+
+Any other instruction can be typed: "Make the mug bright orange", "Add the text "NEW" in
+bold amber capitals".
+
+The model does not always do what it is told, and nothing in the result says so. That is
+what the **1x / 2x / 4x tries** control is for: each try uses another seed, and the results
+sit under "Edits from here" of the picture they were made from, and under "Other versions"
+of each other, to choose from.
+
+### Getting text right
+
+- Put text the picture should show in "double quotes" in the prompt.
+- To replace text with a whole-image edit, quote the old text as well as the new:
+  `Replace the t-shirt text "NO PROBLEM" with "ALL GOOD"`. See the chains under "What has and
+  has not been verified" for how often each wording worked.
+- At 1K, expect headline and medium text to be right and the smallest lines to be garbled.
+  Fix those afterwards: select the line, press **Change text**, type the words.
+- **Fix a long line one sentence at a time.** This matters more than anything else here.
+  The model works on a patch of about a megapixel, so the more text a selection holds, the
+  smaller each letter is in it. A 92-character footer with two misspelled words, selected
+  whole (letters about 22 px tall in the patch), came back still misspelled in 5 of 5 tries
+  on the 2K image and in about half the tries on the 1K one: the model copies what is there.
+  Its first and last sentences, selected separately (letters about 60 px tall), were each
+  right at the first try, 5 of 5.
+- For a design with small print, press **Upscale 2x for small text** first and fix the lines
+  on the larger image: the corrected text is then kept at twice the pixels instead of being
+  scaled back down. The upscale only resamples. Letting the model redraw the whole picture at
+  twice the size was tried and is not offered: it sharpened the picture and changed "99%" to
+  "90%" on the way.
+- Adding the product photo as a second reference to a text fix made the text worse, not better.
+- Ideogram's JSON captions (with `"type":"text"` elements and boxes) work when typed or pasted
+  as the prompt, and are the way to place text deliberately.
+
+## What has and has not been verified
+
+Verified on 2026-12-10 and 2026-12-11 on an Apple M5 Max with 64 GB, macOS 27.2, with the 8-bit build:
+
+- **The real model, in the app window.** In the built `Local Studio.app`, by mouse and keyboard:
+  text to image, a whole-image edit with snapback, a 2K image, cancel of a running job, engine
+  setup, Show in Finder. Then the editing tools, on a generated ad (1184 x 880) and a
+  2048 x 2048 photograph: Upscale 2x; Select a part with Change text and 2 tries; a
+  92-character footer corrected one sentence at a time; Remove; Paint a part with a typed
+  instruction ("Add a small white sailboat on the water."); Sharpen; the compare slider; the
+  queue card with step progress. The saved files were then compared with their sources: every
+  change lies inside its selection (the corrected ad differs from its upscaled original in
+  1.03% of its pixels, in the two rows of text that were selected).
+
+  What went wrong in that run, and stays true: Remove left the boat in at the first try and
+  took it out at the next two; one of four corrected lines came back with stray quotation
+  marks drawn around a word; the footer selected whole was not corrected (see "Getting text
+  right"). A further try, or a smaller selection, fixed each.
+- **Chains built on one start image, in the app window** (2026-12-11, 1K, 12 steps, typed
+  whole-image instructions, 43 to 49 s each). Each step was applied to the result of the one
+  before, and each result was looked at:
+
+  | Start image | Steps, in order | Result |
+  | --- | --- | --- |
+  | A woman at a window in a "NO PROBLEM" t-shirt | new slogan, long curly hair, hands on hips and a smile, night with neon light, a low three-quarter camera angle | All right at the first try except the slogan (below). Face, shirt and room carried through all five steps; after the angle change the slogan follows the fabric |
+  | An empty green lift | add a man leaning on the left wall | Right at the first try; panels, handrails and buttons unchanged |
+  | A colour illustration of a fox under an oak | redraw as a graphite pencil sketch | Right at the first try; same composition, the sign still reads "FOX HOLLOW" |
+  | A helmet and gloves on grey | add a "KODA" patch to the helmet, move it to a glove cuff, make the helmet camouflage | Right at the first try each. Asked for "the left glove", it chose the glove on the right of the picture |
+
+  What went wrong, and stays true. `Change the text on the t-shirt to "ALL GOOD"` replaced
+  only the second line and gave "NO ALL GOOD", 3 of 3 tries. `Replace the t-shirt text
+  "NO PROBLEM" with "ALL GOOD", two lines: "ALL" above "GOOD"` was right 2 of 2. "Warm
+  golden-hour sunlight, an orange sunset sky outside" changed the sky and the buildings and
+  hardly the light on the person, with snapback on and off (off also darkened the room); the
+  night instruction, which said what light falls on her and from where, relit her.
+- **The gallery and the editor's lists.** In the app window, with the real library of 23 to
+  41 pictures, at the window's opening size and zoomed to a 3840 px screen: rows fill the
+  width, Favorites with nothing in it keeps its way back, the star on a tile, "Other
+  versions", a finished edit opening for someone who waits. In the browser mock
+  (`npm run dev`), with pictures from 9:16 to 21:9: every full row measured 99.99 to 100% of
+  the width and no picture was cropped (1622 px of gallery; 864 px by eye); a finished edit
+  did not open over a typed instruction; the library kept its scroll position behind the
+  editor. `src/justify.ts` was also run apart from the app on 4000 random libraries (every
+  picture in exactly one row, in order; full rows fill the width).
+- **The real model, through the core.** `tests/real_model.rs` (not run by default) holds three
+  tests. One checks the download, generates, edits, cancels and generates again. Two run the
+  editing tools: on a designed poster (replace a two-line headline, fix small print with two
+  tries, remove a line, add a word, recolour an object, upscale, fix small print on the 2K
+  image, sharpen, compose a scene from two references) and on a photograph (remove an object
+  with its shadow, change a name on a bowl, recolour through a painted selection, restyle to
+  watercolour, relight to night). They assert sizes, seeds, lineage, what the engine was sent,
+  and that no pixel outside a selection changed. Whether a picture shows what was asked for
+  cannot be asserted: the 17 pictures of the last run were looked at, and all show what was
+  asked for.
+
+  ```bash
+  IDEOGRAM_STUDIO_PYTHON="$HOME/Library/Application Support/com.localstudio.desktop/venv/bin/python3" \
+      cargo test -p studio-core --test real_model -- --ignored --nocapture --test-threads=1
+  ```
+- **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 16 unit tests
+  and 6 end-to-end tests that drive the real worker process, protocol, queue, SQLite store,
+  snapback, part edits, upscale and cancel. On a Mac whose `python3` has no Pillow, point
+  `IDEOGRAM_STUDIO_PYTHON` at the engine's Python as above.
+- `cargo check` of the Tauri shell, `npm run build` (strict TypeScript), `npx tauri build --bundles app`.
+
+Measured with 12 steps (model already on disk; loading it takes 2 to 10 s):
+
+| Job | Time | Peak memory (MLX) |
+| --- | --- | --- |
+| 1024 x 1024 | 28 s | 20.1 GiB |
+| 1536 x 1536 | 92 s | 23.3 GiB |
+| 2048 x 2048 | 4 min 21 s | 29.4 GiB |
+| Edit of a 1024 x 1024 image | 44 s | 25.9 GiB (11.9 GiB less in low memory mode) |
+| Edit of a 1536 x 1536 image | 2 min 35 s | 36.2 GiB |
+| Edit of a selected part (any image size, patch of about a megapixel) | 42 to 52 s | 26.2 to 26.7 GiB |
+| Edit of a selected part of 1.8 megapixels on a 2K image | 105 to 117 s | not measured |
+| 1024 x 1024 from two reference images | 73 to 84 s | not measured |
+| Upscale 2x | under a second | no model involved |
+
+Memory grows with the square of the image area while sampling, and encoding the image being
+edited costs about 8 GiB per megapixel, so the app estimates each job's peak
+(`estimated_peak_gib` in `params.rs`) and keeps it under 70% of the Mac's memory: it switches
+a job to low memory mode when that is what makes it fit, scales an edit's source down when even
+that is not enough, and refuses a chosen size that cannot fit. On this Mac that allows images
+up to about 2816 x 2816 and full-size edits up to about 2112 x 2112.
+
+**Not verified:** the 6-bit, 4-bit and BF16 builds (their revisions are pinned, nothing was
+downloaded or run; BF16 is gated behind Ideogram's license page); any Mac other than this one,
+so the memory estimates for smaller Macs are extrapolated from the 8-bit measurements;
+4K output (no memory for it here); the `.dmg` target and code signing.
+
+`scripts/spike.py` is the original stand-alone benchmark. It takes a repo name or a folder;
+give it the verified snapshot folder under `~/.cache/huggingface/hub/` to stay on the checked files.
+
+## Layout
+
+```
+crates/studio-core/   Rust core (no Tauri dependency, fully testable)
+  src/params.rs         model limits: sizes, 6:1 ratio, reference token budget
+  src/engine.rs         Engine trait + worker client (JSON lines over stdio)
+  src/imageops.rs       snapback, thumbnails, resizing, cutting out and pasting back a selected part
+  src/models.rs         build catalog, RAM detection, Hugging Face cache paths
+  src/store.rs          SQLite library and settings
+  src/studio.rs         job queue, downloads, engine setup, the app service
+  tests/e2e.rs          end-to-end tests against the placeholder engine
+  tests/real_model.rs   the same flow, and the editing tools on a poster and a photograph, against the real model (run on request)
+src-tauri/            Tauri shell: commands and events only
+src/                  React interface (api.ts has a browser mock for `npm run dev`; justify.ts lays out the gallery's rows)
+worker/worker.py      MLX worker (also compiled into the app binary)
+worker/engine-requirements.txt   the engine's dependencies, pinned with hashes (also compiled in)
+scripts/              setup.sh, spike.py
+```
+
+The plan called for six small crates. They are modules of one crate for now; each module has
+no dependency on its siblings' internals, so splitting later is mechanical.
+
+## Notes
+
+- **Engine source.** Ideogram 4.6 support is on a community fork of mflux that is not in an
+  official release. The install is pinned to commit `9bd12ded5`, which was reviewed on
+  2026-12-10: it is official mflux plus one commit adding five Python files (645 lines) under
+  `src/mflux/models/ideogram4_6/`, with no change to install config and no network, shell or
+  file-deleting code; its snapback file is identical to Ideogram's own. The pin lives in
+  `DEFAULT_MFLUX_SPEC` (`crates/studio-core/src/studio.rs`) and `scripts/setup.sh`. Every other
+  package comes from `worker/engine-requirements.txt`: mflux's own lockfile at that commit,
+  exported with hashes, so setup resolves nothing and a tampered download fails to install.
+  Override the engine with `IDEOGRAM_STUDIO_MFLUX` (that path installs unpinned dependencies).
+  Switch to official mflux once it ships Ideogram 4.6. The fork is one person's branch: if it
+  is deleted, a fresh engine setup can no longer fetch the pinned commit.
+- **Weights.** Each build is pinned to one repo revision (`revision` in `models.rs`). The
+  8-bit, 6-bit and 4-bit builds are a community conversion (`OsaurusAI`), not Ideogram's own
+  upload. They are safetensors and JSON only, which hold data and no code, and the tokenizer
+  matches the one in Ideogram's official repo. After a download the worker re-hashes every
+  file against the hash the revision names; a mismatch removes the file and fails the download.
+- **Safety filters.** Ideogram's reference code can call a hosted moderation service; this
+  engine has none. The license's Acceptable Use Policy applies to what you make, and keeping
+  to it is on you.
+- **Cancel** stops the worker process (mflux has no cooperative cancel). The next job reloads the model.
+  The worker also stops by itself within a second if the app quits or crashes.
+- **Memory.** The worker decodes images in strips and caps MLX's buffer cache at 2 GiB. Both
+  leave the picture as it was (no pixel moves by more than 3 levels of 255) and cut the peak
+  for one 1536 x 1536 image from 41 GB to 28 GB.
+- **Rust snapback** follows the idea of Ideogram's pass (blurred difference, threshold, feather)
+  but is not a port: it has no shade matching.
+- **License.** The model weights use the Ideogram 4.6 Non-Commercial Model Agreement
+  (commercial use only under US$1M annual revenue, client revenue included). Check the terms
+  before using outputs commercially.
+- **Environment variables:** `IDEOGRAM_STUDIO_FAKE=1` (placeholder engine),
+  `IDEOGRAM_STUDIO_PYTHON` (use a different Python), `IDEOGRAM_STUDIO_MFLUX` (a different mflux),
+  `HF_HOME` / `HF_HUB_CACHE` (weights location).
