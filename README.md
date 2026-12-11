@@ -196,21 +196,29 @@ Verified on 2026-12-10 and 2026-12-11 on an Apple M5 Max with 64 GB, macOS 27.2,
   IDEOGRAM_STUDIO_PYTHON="$HOME/Library/Application Support/com.localstudio.desktop/venv/bin/python3" \
       cargo test -p studio-core --test real_model -- --ignored --nocapture --test-threads=1
   ```
-- **A first install, from nothing** (2026-12-11). A fresh clone of this repo was built with
-  `./install.sh` (254 crates; the app landed in Applications). A copy of that build with its
-  own empty data folder and an empty model cache was then opened the way Finder opens an app
-  and taken through the first run by mouse: **Set up engine** ("Engine is ready."),
-  **Download** on the 4-bit build, **Generate**. The download was started over files left by
-  an interrupted attempt: they were cleared, the finished file among them was kept, and the
-  percentage followed the bytes on disk without stepping back (it moves in bursts: up to 20 s
-  without change, then a jump). It ended with 19 files and 10,723,186,707 bytes, the size the
-  Hub lists for that revision, every hash checked, and the app switched to the build by
-  itself. The first image (1024 x 1024, 12 steps) took 29 s. This is also the only run of
-  the 4-bit build, and of the download filter as it now stands: the 8-bit build on this Mac
-  was fetched before the filter was narrowed, and holds three files more than a download
-  today would (a README, `osaurus.json`, a scheduler config the engine does not read).
-  All four pinned revisions were also looked up on the Hub: each is its repo's head, and the
-  files the filter selects add up to 18.84, 14.78, 10.72 and 35.03 GB.
+- **A first install, from nothing** (2026-12-11). A clone of this repo from GitHub was built
+  with `./install.sh` (254 crates; the app landed in Applications and its signature verifies).
+  A second build of the same source, under another name so that it had an empty data folder
+  of its own, and pointed at a model cache that held only the leftovers of an interrupted
+  download, was then opened the way Finder opens an app and taken through the first run by
+  mouse: **Set up engine** ("Engine is ready."), **Download** on the 4-bit build,
+  **Generate**; then, after the app was quit and reopened, **Download** on the 8-bit build
+  and **Generate** again.
+
+  | Build | Files | Bytes on disk | Download | First image (1024 x 1024, 12 steps) |
+  | --- | --- | --- | --- | --- |
+  | 4-bit | 19 | 10,723,186,707 | 3 min | 29 s |
+  | 8-bit | 23 | 18,836,216,825 | 6 min | 27 s, showed what was asked for |
+
+  Both byte counts are exactly what the Hub lists for the files the download takes at the
+  pinned revision, and every file's hash was checked again afterwards. The leftovers were
+  cleared when the first download began, and a finished file among them was kept. The
+  percentage followed the bytes on disk without stepping back; it moves in bursts (up to 20 s
+  without change, then a jump). With no build chosen by hand, each became the active build
+  when it finished, the 8-bit taking over from the 4-bit. The 4-bit image came from a prompt
+  that was cut short in typing ("A white cer"), so it shows only that the build loads and
+  draws. All four pinned revisions were also looked up on the Hub: each is its repo's head,
+  and the files the download takes add up to 18.84, 14.78, 10.72 and 35.03 GB.
 - **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 17 unit tests
   and 6 end-to-end tests that drive the real worker process, protocol, queue, SQLite store,
   snapback, part edits, upscale and cancel. On a Mac whose `python3` has no Pillow, point
@@ -240,7 +248,7 @@ up to about 2816 x 2816 and full-size edits up to about 2112 x 2112.
 
 **Not verified:** the 6-bit and BF16 builds (their revisions are pinned and exist, nothing was
 downloaded or run; BF16 is gated behind Ideogram's license page, and keeps its license in a
-`model_licenses/` folder that the download filter does not take); the 4-bit build beyond one image; any Mac other
+`model_licenses/` folder that the download filter does not take); the 4-bit build beyond one image, whose prompt was cut short; any Mac other
 than this one, so the memory estimates for smaller and larger Macs are extrapolated from the
 8-bit measurements; a Mac that has never had the build tools or the engine's packages on it
 (the rehearsal above reused this Mac's downloaded crates and Python packages); 4K output (no

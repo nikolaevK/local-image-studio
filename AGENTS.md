@@ -48,7 +48,8 @@ cd local-image-studio
 writable). The build compiles about 250 crates: under a minute on an M5 Max with the crate
 sources already downloaded, several minutes on a first run. It ends with the line
 `Installed: /Applications/Local Studio.app`. If a tool is missing it lists which, with the
-command to install it, and stops.
+command to install it, and stops. One warning near the end is expected and is not a failure:
+`Warn skipping app notarization, no APPLE_ID …`.
 
 The app is built on the Mac it runs on, so macOS does not quarantine it and there is no
 Gatekeeper prompt. It is signed ad hoc, not with a Developer ID.
@@ -65,7 +66,7 @@ if not, give them to the person word for word.
 2. On the card marked **Recommended**, press **Download**. A bar shows the percentage. It
    moves in bursts, because files reach the disk in large pieces: it can stand still for 20
    seconds and then jump, and it sits at 99% for some seconds at the end while every file is
-   hashed. Measured on a fast line: 10.7 GB in about three minutes. Then the card
+   hashed. Measured on one fast line: 18.8 GB in about six minutes. Then the card
    shows "Active", its button reads "In use", and the chip at the top right reads
    "Ideogram 4.6 Dev" with the build's name. On a Mac with 36 GB or more the recommended
    build is 8-bit, 18.8 GB.
