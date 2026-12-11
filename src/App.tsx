@@ -183,6 +183,7 @@ export default function App() {
               setSelectedId(g.id);
             }}
             onDismissJob={dismissJob}
+            maxPixels={status.max_pixels}
             maxEditPixels={status.max_edit_pixels}
             say={say}
           />

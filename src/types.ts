@@ -17,7 +17,7 @@ export interface JobState {
 export interface Generation {
   id: string;
   created_at: number;
-  kind: "generate" | "edit" | "import" | "upscale";
+  kind: "generate" | "edit" | "import" | "upscale" | "resize";
   prompt: string;
   width: number;
   height: number;
@@ -32,6 +32,9 @@ export interface Generation {
   snapback: boolean;
   favorite: boolean;
 }
+
+/** What changing an image's shape did: queued a redraw, or resized the image at once. */
+export type Reshaped = { type: "queued"; jobs: JobState[] } | { type: "resized"; generation: Generation };
 
 export interface ModelStatus {
   id: string;

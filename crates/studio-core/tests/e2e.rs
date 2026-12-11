@@ -413,3 +413,317 @@ async fn a_selected_part_is_edited_alone_and_references_are_read_small() {
     studio.unload_model().await.unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// ---- an assistant, through MCP ------------------------------------------- //
+
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::ServiceExt;
+use studio_core::remote::{self, Call};
+
+/// Connects a real MCP client to the MCP server, which reaches the app's side
+/// through `socket` as it does in the built app.
+async fn assistant(socket: PathBuf) -> RunningService<RoleClient, ()> {
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(theirs);
+    tokio::spawn(async move {
+        let _ = studio_core::mcp::serve(socket, None, read, write).await;
+    });
+    ().serve(ours).await.expect("the MCP handshake")
+}
+
+async fn tool(client: &RunningService<RoleClient, ()>, name: &'static str, arguments: serde_json::Value) -> CallToolResult {
+    let arguments = arguments.as_object().cloned().unwrap_or_default();
+    client.call_tool(CallToolRequestParams::new(name).with_arguments(arguments)).await.expect("a tool result")
+}
+
+fn text(result: &CallToolResult) -> String {
+    result.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.clone()).collect::<Vec<_>>().join("\n")
+}
+
+/// The pictures in a result, decoded: what the assistant gets to look at.
+fn pictures(result: &CallToolResult) -> Vec<image::DynamicImage> {
+    use base64::Engine as _;
+    result
+        .content
+        .iter()
+        .filter_map(|c| c.as_image())
+        .map(|i| {
+            assert_eq!(i.mime_type, "image/jpeg");
+            image::load_from_memory(&base64::engine::general_purpose::STANDARD.decode(&i.data).unwrap()).unwrap()
+        })
+        .collect()
+}
+
+/// The id in a line such as "Image <id> (generated): ...".
+fn image_id(text: &str) -> String {
+    text.split("Image ").nth(1).and_then(|rest| rest.split(' ').next()).expect("an image id").to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assistant_generates_and_edits_through_mcp() {
+    let (studio, events, dir) = start("mcp");
+    let socket = dir.join(remote::SOCKET_NAME);
+    remote::serve(studio.clone(), &socket).unwrap();
+    // A second copy of the app must not take the socket from the first.
+    assert!(remote::serve(studio.clone(), &socket).is_err());
+    let client = assistant(socket).await;
+
+    let tools: Vec<String> = client.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
+    assert_eq!(tools.len(), 8, "{tools:?}");
+    for name in ["studio_status", "generate_image", "edit_image", "change_shape", "wait_for_images", "list_images", "get_image", "import_image"] {
+        assert!(tools.iter().any(|t| t == name), "{name} missing from {tools:?}");
+    }
+    // Nothing that removes or installs is offered.
+    assert!(!tools.iter().any(|t| t.contains("delete") || t.contains("download") || t.contains("setup")));
+    let info = client.peer_info().expect("server info");
+    assert!(info.instructions.as_deref().unwrap_or_default().contains("double quotes"));
+
+    // Before a model is installed the assistant is told what the person has to do.
+    let status = tool(&client, "studio_status", serde_json::json!({})).await;
+    assert!(text(&status).contains("Model: none downloaded"), "{}", text(&status));
+    let early = tool(&client, "generate_image", serde_json::json!({ "prompt": "a cup" })).await;
+    assert_eq!(early.is_error, Some(true));
+    assert!(text(&early).contains("Download a model"), "{}", text(&early));
+
+    install_model(&studio, &events).await;
+    let status = tool(&client, "studio_status", serde_json::json!({})).await;
+    assert!(text(&status).contains("Engine: ready.") && text(&status).contains("8-bit build"), "{}", text(&status));
+
+    // Text to image, in a shape given as a ratio.
+    let made = tool(
+        &client,
+        "generate_image",
+        serde_json::json!({ "prompt": "A matte black ceramic cup on pale grey paper", "aspect_ratio": "16:9", "seed": 7 }),
+    )
+    .await;
+    assert_eq!(made.is_error, Some(false), "{}", text(&made));
+    let first = studio.generation(&image_id(&text(&made))).unwrap().expect("the image is in the library");
+    let (w, h) = studio_core::params::size_for(16, 9, 1024);
+    assert_eq!((first.width, first.height, first.seed, first.kind.as_str()), (w, h, 7, "generate"));
+    let seen = pictures(&made);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].width(), 1024, "one picture is sent 1024 px wide");
+    assert!(text(&made).contains(&first.path));
+
+    // A file of the person's, brought in as a reference.
+    let file = dir.join("vial.png");
+    image::RgbImage::from_pixel(640, 800, image::Rgb([200, 40, 40])).save(&file).unwrap();
+    let imported = tool(&client, "import_image", serde_json::json!({ "path": file })).await;
+    assert_eq!(imported.is_error, Some(false), "{}", text(&imported));
+    let reference = image_id(&text(&imported));
+    assert_eq!(pictures(&imported).len(), 1);
+    // The window learns of it the same way it learns of a finished job.
+    assert!(events.lock().unwrap().iter().any(|e| matches!(e, Event::Generation { generation } if generation.id == reference)));
+
+    // With a reference and no size given, the picture takes the reference's size.
+    let from_reference = tool(
+        &client,
+        "generate_image",
+        serde_json::json!({ "prompt": "The vial from image 1 on a marble shelf", "reference_image_ids": [reference] }),
+    )
+    .await;
+    assert_eq!(from_reference.is_error, Some(false), "{}", text(&from_reference));
+    let drawn = studio.generation(&image_id(&text(&from_reference))).unwrap().unwrap();
+    assert_eq!((drawn.width, drawn.height), (640, 800));
+    assert_eq!(drawn.references, vec![studio.generation(&reference).unwrap().unwrap().path]);
+
+    // An edit: two tries, both shown, both children of the first image.
+    let edited = tool(
+        &client,
+        "edit_image",
+        serde_json::json!({ "image_id": first.id, "instruction": "Make the cup glossy cobalt blue", "count": 2 }),
+    )
+    .await;
+    assert_eq!(edited.is_error, Some(false), "{}", text(&edited));
+    let seen = pictures(&edited);
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|p| p.width() == 768), "several pictures are sent 768 px wide");
+    let children = studio.children(&first.id).unwrap();
+    assert_eq!(children.len(), 2);
+    assert!(children.iter().all(|g| g.kind == "edit" && g.snapback && (g.width, g.height) == (w, h)));
+    assert!(text(&edited).contains(&format!("Edited from image {}", first.id)));
+
+    // Another shape: drawn again from the image, at the new size.
+    let tall = tool(&client, "change_shape", serde_json::json!({ "image_id": first.id, "aspect_ratio": "9:16" })).await;
+    assert_eq!(tall.is_error, Some(false), "{}", text(&tall));
+    let tall = studio.generation(&image_id(&text(&tall))).unwrap().unwrap();
+    assert_eq!((tall.width, tall.height), studio_core::params::size_for(9, 16, 1024));
+    assert_eq!((tall.kind.as_str(), tall.parent_id.as_deref(), tall.snapback), ("edit", Some(first.id.as_str()), false));
+    assert_eq!(tall.prompt, studio_core::imageops::reshape_prompt((9, 16)));
+    // The same shape, larger: resized as it is, at once, and shown in the window.
+    let larger = tool(&client, "change_shape", serde_json::json!({ "image_id": first.id, "aspect_ratio": "16:9", "size": "2K" })).await;
+    assert!(text(&larger).contains("(resized, not redrawn)") && text(&larger).contains(&format!("Resized from image {}", first.id)), "{}", text(&larger));
+    assert_eq!(pictures(&larger).len(), 1);
+    let larger = studio.generation(&image_id(&text(&larger))).unwrap().unwrap();
+    // As wide as a 2K 16:9 picture, and as high as keeps its own proportions.
+    let wide = studio_core::params::size_for(16, 9, 2048).0;
+    let high = (h as f64 * wide as f64 / w as f64).round() as u32;
+    assert_eq!((larger.kind.as_str(), larger.width, larger.height, larger.steps), ("resize", wide, high, 0));
+    assert!(events.lock().unwrap().iter().any(|e| matches!(e, Event::Generation { generation } if generation.id == larger.id)));
+    studio.delete_generation(&tall.id).unwrap();
+    studio.delete_generation(&larger.id).unwrap();
+
+    // The library, as the assistant reads it.
+    let listed = tool(&client, "list_images", serde_json::json!({})).await;
+    assert!(pictures(&listed).is_empty());
+    for id in [&first.id, &reference, &drawn.id, &children[0].id, &children[1].id] {
+        assert!(text(&listed).contains(id.as_str()), "{id} missing from {}", text(&listed));
+    }
+    assert!(text(&listed).contains("Prompt: A matte black ceramic cup on pale grey paper"));
+    let one = tool(&client, "get_image", serde_json::json!({ "image_id": children[0].id })).await;
+    assert_eq!(pictures(&one).len(), 1);
+    assert!(text(&one).contains("Instruction: Make the cup glossy cobalt blue"));
+
+    // What it gets wrong comes back as something it can read and correct.
+    for (name, arguments, expected) in [
+        ("generate_image", serde_json::json!({ "prompt": "a cup", "aspect_ratio": "wide" }), "aspect_ratio must look like"),
+        ("generate_image", serde_json::json!({ "prompt": "a cup", "size": "8K" }), "size must be"),
+        ("generate_image", serde_json::json!({ "prompt": "a cup", "reference_image_ids": ["nope"] }), "no image with id nope"),
+        ("edit_image", serde_json::json!({ "image_id": "nope", "instruction": "bluer" }), "no image with id nope"),
+        ("get_image", serde_json::json!({ "image_id": "nope" }), "no image with id nope"),
+        ("import_image", serde_json::json!({ "path": dir.join("missing.png") }), "No such file"),
+        ("wait_for_images", serde_json::json!({ "job_ids": ["nope"] }), "no job or image with id nope"),
+        ("change_shape", serde_json::json!({ "image_id": first.id, "aspect_ratio": "16:9" }), "already has this shape and size"),
+        ("change_shape", serde_json::json!({ "image_id": first.id, "aspect_ratio": "tall" }), "aspect_ratio must look like"),
+        ("change_shape", serde_json::json!({ "image_id": "nope", "aspect_ratio": "1:1" }), "no longer in the library"),
+    ] {
+        let result = tool(&client, name, arguments).await;
+        assert!(text(&result).contains(expected), "{name}: {}", text(&result));
+    }
+    assert_eq!(studio.list_generations(100, 0).unwrap().len(), 5, "the failed calls made nothing");
+
+    client.cancel().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A real image takes longer than an assistant's app waits for a tool. The
+/// call then answers with the job's id, and the image is collected later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_image_is_collected_with_a_second_call() {
+    let (studio, events, dir) = start("mcp-wait");
+    install_model(&studio, &events).await;
+
+    let call = Call { tool: "generate_image".into(), arguments: serde_json::json!({ "prompt": "a cup", "count": 2 }) };
+    let early = remote::call_within(&studio, call, Duration::from_millis(50)).await;
+    assert!(!early.is_error && early.images.is_empty(), "{}", early.text);
+    assert!(early.text.contains("Not finished yet. Call wait_for_images with job_ids ["), "{}", early.text);
+    let ids: Vec<String> = studio.list_jobs().iter().map(|j| j.id.clone()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.iter().all(|id| early.text.contains(id.as_str())), "{}", early.text);
+
+    let call = Call { tool: "wait_for_images".into(), arguments: serde_json::json!({ "job_ids": ids }) };
+    let later = remote::call_within(&studio, call, Duration::from_secs(30)).await;
+    assert!(!later.is_error && !later.text.contains("Not finished"), "{}", later.text);
+    assert_eq!(later.images.len(), 2);
+    assert!(later.images.iter().all(|path| PathBuf::from(path).is_file()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_assistant_is_told_when_the_app_is_closed() {
+    let nowhere = std::env::temp_dir().join(format!("local-studio-test-closed-{}.sock", std::process::id()));
+    let client = assistant(nowhere).await;
+    let result = tool(&client, "studio_status", serde_json::json!({})).await;
+    assert_eq!(result.is_error, Some(true));
+    assert!(text(&result).contains("Local Studio is not running"), "{}", text(&result));
+    client.cancel().await.unwrap();
+}
+
+/// The 2026-07-28 revision of MCP has no handshake: each request names its
+/// protocol version. Newer assistants' apps speak it, older ones the
+/// handshake the test above uses, and the server has to answer both.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_also_answers_without_a_handshake() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (studio, _events, dir) = start("mcp-modern");
+    let socket = dir.join(remote::SOCKET_NAME);
+    remote::serve(studio, &socket).unwrap();
+    let (ours, theirs) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(theirs);
+    tokio::spawn(async move {
+        let _ = studio_core::mcp::serve(socket, None, read, write).await;
+    });
+    let (read, mut write) = tokio::io::split(ours);
+    let mut lines = BufReader::new(read).lines();
+
+    let meta = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "1" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    let requests = [
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": { "_meta": meta } }),
+        serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": { "_meta": meta } }),
+        serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "studio_status", "arguments": {}, "_meta": meta } }),
+    ];
+    let mut answers = Vec::new();
+    for request in &requests {
+        write.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.expect("an answer in time").unwrap().unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["id"], request["id"], "{answer}");
+        assert!(answer.get("error").is_none(), "{answer}");
+        answers.push(answer);
+    }
+    let versions = answers[0]["result"]["supportedVersions"].to_string();
+    assert!(versions.contains("2026-07-28") && versions.contains("2025-11-25"), "{versions}");
+    assert_eq!(answers[1]["result"]["tools"].as_array().map(Vec::len), Some(8));
+    assert!(answers[2]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("Engine: ready."), "{}", answers[2]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Changing an image's shape: another shape is drawn again by the model, the
+/// same shape at another size is resampled.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_is_remade_in_another_shape_or_size() {
+    use studio_core::{params, Reshaped};
+
+    let (studio, events, dir) = start("reshape");
+    install_model(&studio, &events).await;
+    let (w, h) = params::size_for(4, 3, 1024);
+    let made = studio.enqueue(GenerateRequest { prompt: "a cup".into(), width: Some(w), height: Some(h), ..Default::default() }).unwrap();
+    let source = made[0].id.clone();
+    wait_for(&events, "the source", |ev| job_status(ev, &source) == Some(JobStatus::Done)).await;
+
+    // 4:3 to 1:1 and to 9:16: jobs, two tries of the first.
+    let Reshaped::Queued { jobs: square } = studio.reshape(&source, (1, 1), 1024, Some(2), Some(5)).await.unwrap() else {
+        panic!("another shape is drawn by the model");
+    };
+    let Reshaped::Queued { jobs: tall } = studio.reshape(&source, (9, 16), 1024, None, None).await.unwrap() else {
+        panic!("another shape is drawn by the model");
+    };
+    assert_eq!((square.len(), tall.len()), (2, 1));
+    let last = tall[0].id.clone();
+    wait_for(&events, "the new shapes", |ev| job_status(ev, &last) == Some(JobStatus::Done)).await;
+    for (id, size, seed) in [(&square[0].id, (1024, 1024), Some(5)), (&square[1].id, (1024, 1024), Some(6)), (&last, params::size_for(9, 16, 1024), None)] {
+        let g = studio.generation(id).unwrap().unwrap();
+        assert_eq!((g.width, g.height), size);
+        assert_eq!((g.kind.as_str(), g.parent_id.as_deref(), g.snapback), ("edit", Some(source.as_str()), false));
+        assert!(g.prompt.starts_with("Image 1 remade as a "), "{}", g.prompt);
+        assert!(seed.map_or(true, |seed| g.seed == seed));
+    }
+    assert_eq!(studio.children(&source).unwrap().len(), 3);
+
+    // 4:3 at 1K to 4:3 at 2K and back: resampled at once, nothing stretched.
+    let Reshaped::Resized { generation: larger } = studio.reshape(&source, (4, 3), 2048, None, None).await.unwrap() else {
+        panic!("the same shape is resampled");
+    };
+    assert_eq!((larger.width, larger.height, larger.kind.as_str(), larger.steps), (w * 2, h * 2, "resize", 0));
+    assert_eq!(larger.parent_id.as_deref(), Some(source.as_str()));
+    assert!(PathBuf::from(&larger.path).is_file() && PathBuf::from(&larger.thumb).is_file());
+    assert_eq!(image::image_dimensions(&larger.path).unwrap(), (w * 2, h * 2));
+    let Reshaped::Resized { generation: smaller } = studio.reshape(&larger.id, (4, 3), 1024, None, None).await.unwrap() else {
+        panic!("the same shape is resampled");
+    };
+    assert_eq!((smaller.width, smaller.height), (w, h));
+    // Its own shape and size: nothing to do.
+    assert!(studio.reshape(&source, (4, 3), 1024, None, None).await.unwrap_err().to_string().contains("already has this shape and size"));
+    // A size this Mac's memory cannot draw is refused like any other job (the placeholder engine has no limit).
+    assert!(studio.reshape("nope", (1, 1), 1024, None, None).await.is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

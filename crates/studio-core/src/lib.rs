@@ -3,12 +3,14 @@
 
 pub mod engine;
 pub mod imageops;
+pub mod mcp;
 pub mod models;
 pub mod params;
+pub mod remote;
 pub mod store;
 pub mod studio;
 
-pub use studio::{Config, Event, GenerateRequest, JobState, JobStatus, Status, Studio};
+pub use studio::{Config, Event, GenerateRequest, JobState, JobStatus, Reshaped, Status, Studio};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

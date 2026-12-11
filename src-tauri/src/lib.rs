@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use studio_core::store::Generation;
-use studio_core::{Config, GenerateRequest, JobState, Status, Studio};
+use studio_core::{Config, GenerateRequest, JobState, Reshaped, Status, Studio};
 use tauri::{Emitter, Manager, State};
 
 type CmdResult<T> = Result<T, String>;
@@ -97,6 +97,12 @@ async fn upscale(studio: State<'_, Studio>, id: String) -> CmdResult<Generation>
     studio.upscale(&id).await.map_err(err)
 }
 
+/// A version of an image in another shape or size; see `Studio::reshape`.
+#[tauri::command]
+async fn reshape(studio: State<'_, Studio>, id: String, aspect: (u32, u32), base: u32, count: Option<u32>) -> CmdResult<Reshaped> {
+    studio.reshape(&id, aspect, base, count, None).await.map_err(err)
+}
+
 /// Shows a library image in Finder. Takes the image's id and looks the file up,
 /// so the page can never hand `open` a path or an option of its choosing.
 #[tauri::command]
@@ -115,10 +121,31 @@ fn reveal_in_finder(studio: State<'_, Studio>, id: String) -> CmdResult<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    // `local-studio --mcp` is the MCP server an assistant's app starts
+    // (studio_core::mcp). It opens no window; it passes tool calls to the app.
+    if std::env::args().any(|arg| arg == "--mcp") {
+        let data_dir = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join("Library/Application Support")
+            .join(&context.config().identifier);
+        // The bundle this binary sits in (X.app/Contents/MacOS/local-studio),
+        // for opening the app when it is closed. None in a development build.
+        let app = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.ancestors().nth(3).map(PathBuf::from))
+            .filter(|bundle| bundle.extension().is_some_and(|e| e == "app"));
+        let socket = data_dir.join(studio_core::remote::SOCKET_NAME);
+        if let Err(e) = tauri::async_runtime::block_on(studio_core::mcp::run(socket, app)) {
+            eprintln!("local-studio --mcp: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
+            let socket = data_dir.join(studio_core::remote::SOCKET_NAME);
             let config = Config {
                 data_dir,
                 python: std::env::var_os("IDEOGRAM_STUDIO_PYTHON").map(PathBuf::from),
@@ -127,12 +154,18 @@ pub fn run() {
             let handle = app.handle().clone();
             // `Studio::start` spawns its queue task, so enter the async runtime first.
             let studio = tauri::async_runtime::block_on(async move {
-                Studio::start(
+                let studio = Studio::start(
                     config,
                     Box::new(move |event| {
                         let _ = handle.emit("studio", &event);
                     }),
-                )
+                )?;
+                // Assistants reach the app through this socket (studio_core::remote).
+                // The app works without it, so a failure here is only reported.
+                if let Err(e) = studio_core::remote::serve(studio.clone(), &socket) {
+                    eprintln!("Assistants cannot reach this copy of the app: {e}");
+                }
+                Ok::<_, studio_core::Error>(studio)
             })?;
             app.manage(studio);
             Ok(())
@@ -155,8 +188,9 @@ pub fn run() {
             delete_generation,
             import_image,
             upscale,
+            reshape,
             reveal_in_finder
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Local Studio");
 }

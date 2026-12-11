@@ -191,7 +191,7 @@ export default function StudioView(p: Props) {
                         <div key={t.id} className="tile" style={{ width: shape(t) * row.height }}>
                           <button className="tile-open" onClick={() => p.onOpen(t)} title={t.prompt}>
                             <img src={api.fileUrl(t.thumb || t.path)} alt={t.prompt} loading="lazy" />
-                            <span className="tag">{t.kind === "edit" ? "Edit" : t.kind === "import" ? "Imported" : t.kind === "upscale" ? "Upscaled" : `${t.width}×${t.height}`}</span>
+                            <span className="tag">{t.kind === "edit" ? "Edit" : t.kind === "import" ? "Imported" : t.kind === "upscale" ? "Upscaled" : t.kind === "resize" ? "Resized" : `${t.width}×${t.height}`}</span>
                           </button>
                           <button
                             className={t.favorite ? "tile-star on" : "tile-star"}

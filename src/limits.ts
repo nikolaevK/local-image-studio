@@ -40,6 +40,12 @@ export function sizeFor(aw: number, ah: number, base: number): [number, number] 
   return [w, h];
 }
 
+// Whether two sizes have the same shape, give or take the rounding of sizes
+// to the 16 px grid.
+export function sameShape(a: [number, number], b: [number, number]): boolean {
+  return Math.abs(a[0] / a[1] / (b[0] / b[1]) - 1) < 0.035;
+}
+
 // The size a reference is read at for a picture of `outputArea` pixels: its
 // own, or scaled down to that area (at least a megapixel).
 export function capReference(w: number, h: number, outputArea: number): [number, number] {

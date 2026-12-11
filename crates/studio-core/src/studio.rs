@@ -86,6 +86,16 @@ pub struct GenerateRequest {
     pub selection: Option<Vec<u8>>,
 }
 
+/// What `Studio::reshape` did with an image.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Reshaped {
+    /// Another shape: the model draws the picture again. These are its jobs.
+    Queued { jobs: Vec<JobState> },
+    /// The same shape at another size: resampled, and in the library already.
+    Resized { generation: Generation },
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -464,6 +474,12 @@ impl Studio {
         .map_err(|e| Error::Other(e.to_string()))?
     }
 
+    /// Tells the shell about an image that reached the library by another way
+    /// than a job, so the window can show it.
+    pub(crate) fn announce(&self, generation: &Generation) {
+        (self.inner.sink)(Event::Generation { generation: generation.clone() });
+    }
+
     /// Doubles an image's pixel size by resampling it. The content stays as
     /// it is; what is gained is room: a part selected in the result is edited
     /// with twice the pixels, which is what small text needs. The model is
@@ -476,6 +492,48 @@ impl Studio {
         if width.max(height) > params::SIDE_MAX || width as u64 * height as u64 > params::MAX_AREA {
             return Err(Error::Other(format!("{width} x {height} is larger than the model works with.")));
         }
+        let note = format!("Upscaled from {} x {}", source.width, source.height);
+        self.resampled(source, width, height, "upscale", note).await
+    }
+
+    /// Makes a version of an image in another shape or size, for example a
+    /// 4:3 picture as 1:1 or 9:16. `aspect` and `base` are those of
+    /// `params::size_for`.
+    ///
+    /// Another shape is drawn by the model, with the image as its reference
+    /// and `imageops::reshape_prompt` as the instruction: `count` tries,
+    /// queued like edits of the image. The same shape at another size is
+    /// resampled, larger or smaller, which keeps the content exactly; see
+    /// `upscale` for why the model is not asked to do that.
+    pub async fn reshape(&self, id: &str, aspect: (u32, u32), base: u32, count: Option<u32>, seed: Option<u64>) -> Result<Reshaped> {
+        let source = self.generation(id)?.ok_or_else(|| Error::Other("That image is no longer in the library.".into()))?;
+        let (width, height) = params::size_for(aspect.0, aspect.1, base);
+        if params::same_shape((source.width, source.height), (width, height)) {
+            // Scaled evenly to the new size's longer side, so nothing is stretched.
+            let scale = width.max(height) as f64 / source.width.max(source.height) as f64;
+            let (width, height) = ((source.width as f64 * scale).round() as u32, (source.height as f64 * scale).round() as u32);
+            if (width, height) == (source.width, source.height) {
+                return Err(Error::Other(format!("The image already has this shape and size ({width} x {height}).")));
+            }
+            let note = format!("Resized from {} x {}", source.width, source.height);
+            return Ok(Reshaped::Resized { generation: self.resampled(source, width, height, "resize", note).await? });
+        }
+        let jobs = self.enqueue(GenerateRequest {
+            prompt: imageops::reshape_prompt(aspect),
+            width: Some(width),
+            height: Some(height),
+            seed,
+            count,
+            parent_id: Some(source.id),
+            // Every pixel is drawn anew: there are none to put back.
+            snapback: Some(false),
+            ..Default::default()
+        })?;
+        Ok(Reshaped::Queued { jobs })
+    }
+
+    /// Adds a copy of `source` resampled to `width` x `height` to the library.
+    async fn resampled(&self, source: Generation, width: u32, height: u32, kind: &'static str, note: String) -> Result<Generation> {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || -> Result<Generation> {
             let id = uuid::Uuid::new_v4().to_string();
@@ -486,8 +544,8 @@ impl Studio {
             let g = Generation {
                 id,
                 created_at: now_ms(),
-                kind: "upscale".into(),
-                prompt: format!("Upscaled from {} x {}", source.width, source.height),
+                kind: kind.into(),
+                prompt: note,
                 width,
                 height,
                 seed: 0,

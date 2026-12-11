@@ -122,6 +122,7 @@ and revisions for the other builds are in `crates/studio-core/src/models.rs`.
 | The engine's Python environment | `venv/` in that folder |
 | Model weights | `~/.cache/huggingface/hub/` (or wherever `HF_HOME` / `HF_HUB_CACHE` point) |
 | Engine log | Models, then "Show engine log" |
+| The socket an assistant's MCP server talks to | `assistant.sock` in the data folder, there while the app runs |
 
 ## When something goes wrong
 
@@ -140,7 +141,7 @@ and revisions for the other builds are in `crates/studio-core/src/models.rs`.
 ## Working on the code
 
 ```bash
-cargo test -p studio-core        # 17 unit and 6 end-to-end tests, placeholder engine, no model
+cargo test -p studio-core        # 20 unit and 11 end-to-end tests, placeholder engine, no model
 npm run build                    # strict TypeScript, then the production bundle
 npm run app:fake                 # the app with placeholder images: no engine, no model
 npx tauri build --bundles app    # target/release/bundle/macos/Local Studio.app
@@ -166,6 +167,13 @@ Things to know before changing anything:
   only after reading what changed upstream, and say so in the commit.
 - **`worker/worker.py` and `worker/engine-requirements.txt` are compiled into the binary**
   and written to the data folder when the app starts. A change to either needs a rebuild.
+- **An assistant can drive the app** (README, "Use it from Claude or ChatGPT"). The running
+  app serves `remote.rs` on `assistant.sock` in the data folder; `local-studio --mcp` is the
+  MCP server (`mcp.rs`) an assistant's app starts, and it forwards each tool call to that
+  socket. The tool descriptions, the argument descriptions (doc comments in `remote.rs`) and
+  `INSTRUCTIONS` are what the assistant reads: changing a word there changes how it prompts.
+  `remote::WAIT` is 40 s because Codex gives a tool call 60 s. Adding the server to a
+  person's Claude or Codex configuration changes their setup: ask first.
 - **Download progress is read from the disk**, from the repo's `blobs` folder in the
   Hugging Face cache (`models::downloaded_bytes`). It depends on how huggingface_hub 1.33
   lays out a download; check it again if that package's pin moves.

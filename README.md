@@ -9,6 +9,8 @@ manager plus a create and edit studio. No node graph.
   supervised Python worker (`worker/worker.py`) that the app starts, watches and restarts.
   The worker loads weights from a local folder with the network switched off; only engine
   setup and model downloads go online.
+- **Assistants:** an MCP server in the same binary (`local-studio --mcp`) lets Claude or
+  ChatGPT's desktop tools make and edit images here; see "Use it from Claude or ChatGPT".
 
 ## Install it
 
@@ -59,6 +61,8 @@ To try the interface without a model: `npm run app:fake` (placeholder images, sa
 | Edit one selected part: drag a box or paint over it, then say what to change | Built. See "Editing a part" below. No pixel outside the selection changes; about 45 s for a part up to about a megapixel, whatever the image's size |
 | One-click instructions for a selection: Change text, Remove, Sharpen | Built |
 | 1, 2 or 4 tries of an edit | Built. Tries differ by seed. The first to finish opens, unless an instruction is being typed or a part is selected; each lists the others under "Other versions" |
+| Change shape: a version of an image in another aspect ratio or size | Built. See "Changing shape and size" below. Another shape is drawn again by the model (about 45 s at 1K); the same shape at another size is resized, larger or smaller |
+| Use from an assistant (Claude Desktop, Claude Code, Codex) over MCP | Built. See "Use it from Claude or ChatGPT" below |
 | Upscale 2x for small text | Built. Resamples the picture (nothing in it changes), so text fixed afterwards keeps twice the pixels |
 | Before / after compare slider, edit chain strip, branches, other versions of the same step | Built |
 | Reference images with a live token meter; automatic scale-down to the 20,480 token budget | Built. Chips are numbered the way a prompt refers to them ("image 1", "image 2"). A reference is read at the size of the picture being made (at least a megapixel), which is what makes this fast |
@@ -67,8 +71,9 @@ To try the interface without a model: `npm run app:fake` (placeholder images, sa
 | Model manager: RAM fit, pinned and verified download with progress, switch build, low memory mode, unload | Built |
 | Drag image files onto the window to import them as references | Built. Imports apply the camera's rotation and flatten transparency onto white |
 
-Not built: expanding a picture beyond its edges (tried once by padding it with grey and asking
-the model to continue the scene; it left the grey as it was), transparent backgrounds and layers
+Not built: expanding a picture beyond its edges while keeping every existing pixel (padding
+it, grey or blurred, and asking the model to continue the scene left the padding as it was;
+Change shape redraws the whole picture instead), transparent backgrounds and layers
 (the open model has neither), magic prompt (it needs Ideogram's vision-language adapter, which
 this mflux build does not carry), a JSON layout builder (a JSON caption typed or pasted into the
 prompt box works as it is), presets and brand kits, LoRA loading, signed installer.
@@ -136,6 +141,103 @@ of each other, to choose from.
 - Adding the product photo as a second reference to a text fix made the text worse, not better.
 - Ideogram's JSON captions (with `"type":"text"` elements and boxes) work when typed or pasted
   as the prompt, and are the way to place text deliberately.
+
+## Use it from Claude or ChatGPT
+
+An assistant can work the app on a person's behalf: write the prompt, start the image, look
+at the result and correct it. The bridge is an MCP server built into the app. The assistant's
+own app starts `local-studio --mcp` and talks to it; that process opens no window and passes
+each request to the running app over a private socket in the app's data folder, opening the
+app first if it is closed. Images are made on this Mac by the same queue the window uses, and
+they appear in the window's gallery as they finish.
+
+```
+assistant's app --(MCP over stdio)--> local-studio --mcp --(assistant.sock)--> Local Studio --> the model
+```
+
+Add it once to the assistant's app:
+
+| Assistant | How |
+| --- | --- |
+| Claude Desktop | Add the JSON below to `~/Library/Application Support/Claude/claude_desktop_config.json`, beside what is already there (Settings, Developer, Edit Config opens the file, in versions that show that page), then quit and reopen Claude. `~/Library/Logs/Claude/mcp-server-local-studio.log` says whether it connected |
+| Claude Code | `claude mcp add --scope user local-studio -- "/Applications/Local Studio.app/Contents/MacOS/local-studio" --mcp` |
+| Codex CLI, the Codex IDE extension and the ChatGPT desktop app | They share `~/.codex/config.toml`: add the TOML below |
+
+```json
+{
+  "mcpServers": {
+    "local-studio": {
+      "command": "/Applications/Local Studio.app/Contents/MacOS/local-studio",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+```toml
+[mcp_servers.local-studio]
+command = "/Applications/Local Studio.app/Contents/MacOS/local-studio"
+args = ["--mcp"]
+```
+
+chatgpt.com and claude.ai in a browser, and the phone apps, cannot reach it: they connect to
+servers on the public internet, and this one is a program on the Mac. Giving the app a public
+address is not built.
+
+The assistant gets eight tools:
+
+| Tool | What it does |
+| --- | --- |
+| `studio_status` | Whether the engine and a model are ready, which sizes this Mac can make, what is in the queue |
+| `generate_image` | New images from a prompt: shape, 1K or 2K, 1 to 4 images, seed, up to 5 library images as references |
+| `edit_image` | A library image changed by instruction; the original is kept |
+| `change_shape` | A library image in another shape or size (see "Changing shape and size") |
+| `wait_for_images` | Collects images that were not finished when an earlier call answered |
+| `list_images`, `get_image` | The library as a list, and one image to look at |
+| `import_image` | Copies an image file on this Mac into the library, to edit it or use it as a reference |
+
+Deleting images, engine setup, model downloads and settings are not offered: those stay with
+the person, in the window.
+
+Things to know:
+
+- **The prompt is the assistant's work.** The model draws what a prompt says and nothing
+  more: given "use this vial and make an ad", it draws the vial. The server tells the
+  assistant how this model wants to be prompted (describe the finished picture, put text in
+  double quotes, refer to references as "image 1"), and the assistant sees each result, so it
+  can correct what came out wrong. In a test, Claude Code turned that one-line brief into a
+  full art-directed prompt and three ad variations without being asked how.
+- **A call answers within 40 seconds.** An image that needs longer comes back as a job id, and
+  the assistant collects it with `wait_for_images`. A 1K image takes 30 to 50 s, so one or
+  two calls; a 2K image took 5 min 18 s here, which is eight calls. (40 s because Codex
+  stops a tool call after 60 s unless `tool_timeout_sec` is raised.)
+- **What leaves the Mac.** The model, the weights and the full-size images stay here. The
+  assistant itself is a cloud service: the prompts it writes and the previews it is shown
+  (JPEG, at most 1024 px on the long side) go to its provider like the rest of that
+  conversation.
+- **`import_image` reads a file at a path the assistant names**, anywhere this user account
+  can read. Whether the assistant's app asks before each tool call is that app's setting.
+- **Nothing listens on the network.** The socket is a file, `assistant.sock` in the data
+  folder, open to this user account only.
+
+## Changing shape and size
+
+**Change shape** in the editor, and `change_shape` for an assistant, make a version of an image
+in another shape or size: a 4:3 advert as 1:1 or 9:16, at 1K or 2K.
+
+- **Another shape.** The model draws the picture again for the new shape, with the image as
+  its reference and a fixed instruction (`imageops::reshape_prompt`): the same scene, objects
+  and style, the exact wording of every text, composed for the new shape. It is a new
+  drawing, not a crop or a stretch, so things move and small details change; 1, 2 or 4 tries
+  can be asked for. About 45 s at 1K.
+- **The same shape at another size.** The image is resized as it is (Lanczos), in under a
+  second, and nothing is redrawn: 1184 x 880 becomes 2368 x 1760 at 2K. Smaller works the
+  same way.
+
+Two other ways were tried on the real model and lost. Padding the picture to the new shape
+and asking the model to fill the padding leaves the padding as it was, grey or blurred. And
+an instruction that does not ask for the frame to be filled gave a 9:16 picture with the wide
+layout in a band across the middle and dark fades above and below.
 
 ## What has and has not been verified
 
@@ -219,9 +321,34 @@ Verified on 2026-12-10 and 2026-12-11 on an Apple M5 Max with 64 GB, macOS 27.2,
   that was cut short in typing ("A white cer"), so it shows only that the build loads and
   draws. All four pinned revisions were also looked up on the Hub: each is its repo's head,
   and the files the download takes add up to 18.84, 14.78, 10.72 and 35.03 GB.
-- **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 17 unit tests
-  and 6 end-to-end tests that drive the real worker process, protocol, queue, SQLite store,
-  snapback, part edits, upscale and cancel. On a Mac whose `python3` has no Pillow, point
+- **The assistant bridge and Change shape, with the real model** (2026-12-11, 8-bit build, in a
+  second build of the app under another name, with a data folder of its own).
+
+  *An MCP client.* The official Python client (`mcp` 2.3.0) started `local-studio --mcp` and
+  called every tool, once with the `initialize` handshake and once with the 2026-07-28
+  revision's `server/discover`. With the app closed, the first call opened it. A
+  1024 x 1024 image came back from the first call in 33.5 s. An advert drawn from a library
+  image (912 x 1152, 49 s) came back as a job id after 40 s and was collected with
+  `wait_for_images`. An edit with two tries, an import and the library calls worked; a 4K
+  request was refused with the memory estimate. Every returned picture was looked at, and
+  each image showed up in the window's gallery as it finished.
+
+  *An assistant.* Claude Code, given this server and the one line "Use that vial and create
+  an ad creative for Meta advertising", asked for the status, looked at the vial, wrote a
+  full prompt of its own, made three 4:5 variations with the vial as reference, looked at
+  them and started a 2K render of one.
+
+  *Change shape.* Through `change_shape`: a 4:3 coffee advert as 1:1 and as 9:16, a 4:5
+  advert as 16:9 and as 9:16, a square product photograph as 16:9. Each filled its frame and
+  kept every word (headline, subline, button, label); in one 9:16 the headline runs slightly
+  over the cup. The 4:3 advert at 2K came back resized to 2368 x 1760 in 0.2 s, and its own
+  shape and size were refused with a message. In the window, **Change shape** on the 4:3
+  advert with the shape it starts on (1:1) drew the square version in 42 s and opened it.
+- **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 20 unit tests
+  and 11 end-to-end tests that drive the real worker process, protocol, queue, SQLite store,
+  snapback, part edits, upscale, cancel, Change shape, and the MCP server through the
+  official Rust client (with and without the handshake, an image collected by a second
+  call, the app closed). On a Mac whose `python3` has no Pillow, point
   `IDEOGRAM_STUDIO_PYTHON` at the engine's Python as above.
 - `cargo check` of the Tauri shell, `npm run build` (strict TypeScript), `npx tauri build --bundles app`.
 
@@ -237,7 +364,9 @@ Measured with 12 steps (model already on disk; loading it takes 2 to 10 s):
 | Edit of a selected part (any image size, patch of about a megapixel) | 42 to 52 s | 26.2 to 26.7 GiB |
 | Edit of a selected part of 1.8 megapixels on a 2K image | 105 to 117 s | not measured |
 | 1024 x 1024 from two reference images | 73 to 84 s | not measured |
-| Upscale 2x | under a second | no model involved |
+| Change shape at 1K (4:3 to 1:1, 4:3 and 4:5 to 9:16, 4:5 and 1:1 to 16:9) | 42 to 47 s | not measured |
+| 1824 x 2288 (4:5 at 2K) from one reference image | 5 min 18 s | not measured |
+| Upscale 2x, or a resize to another size | under a second | no model involved |
 
 Memory grows with the square of the image area while sampling, and encoding the image being
 edited costs about 8 GiB per megapixel, so the app estimates each job's peak
@@ -246,7 +375,13 @@ a job to low memory mode when that is what makes it fit, scales an edit's source
 that is not enough, and refuses a chosen size that cannot fit. On this Mac that allows images
 up to about 2816 x 2816 and full-size edits up to about 2112 x 2112.
 
-**Not verified:** the 6-bit and BF16 builds (their revisions are pinned and exist, nothing was
+**Not verified:** a tool call from Claude Desktop (version 19.9903 started the server from
+the entry above and listed its tools, by its own log; no image was made from it yet); Codex
+and the ChatGPT desktop app as clients of the MCP server (their entry follows OpenAI's
+documentation; Claude Code and the official Python client are what was run); choosing another shape from the list in the built app's window (there the
+button was pressed with the shape it starts on; the list, the three sizes and the Resize
+button were worked in the browser preview, which has no engine, and the other shapes were
+drawn through the assistant's tool, which runs the same code); Change shape at 2K; the 6-bit and BF16 builds (their revisions are pinned and exist, nothing was
 downloaded or run; BF16 is gated behind Ideogram's license page, and keeps its license in a
 `model_licenses/` folder that the download filter does not take); the 4-bit build beyond one image, whose prompt was cut short; any Mac other
 than this one, so the memory estimates for smaller and larger Macs are extrapolated from the
@@ -265,6 +400,8 @@ crates/studio-core/   Rust core (no Tauri dependency, fully testable)
   src/params.rs         model limits: sizes, 6:1 ratio, reference token budget
   src/engine.rs         Engine trait + worker client (JSON lines over stdio)
   src/imageops.rs       snapback, thumbnails, resizing, cutting out and pasting back a selected part
+  src/remote.rs         what an assistant can ask of the app, served on a socket in the data folder
+  src/mcp.rs            the MCP server (`local-studio --mcp`): the tools, and the instructions the assistant reads
   src/models.rs         build catalog, RAM detection, Hugging Face cache paths
   src/store.rs          SQLite library and settings
   src/studio.rs         job queue, downloads, engine setup, the app service

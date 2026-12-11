@@ -71,6 +71,14 @@ pub fn size_for(aspect_w: u32, aspect_h: u32, base: u32) -> (u32, u32) {
     (w, h)
 }
 
+/// Whether two sizes have the same shape. Sizes are rounded to a 16 px grid,
+/// so one aspect ratio comes out up to 3% apart between tiers; the nearest
+/// two ratios on offer, 3:4 and 4:5, are more than 5% apart.
+pub fn same_shape(a: (u32, u32), b: (u32, u32)) -> bool {
+    let ratio = |(w, h): (u32, u32)| w as f64 / h as f64;
+    (ratio(a) / ratio(b) - 1.0).abs() < 0.035
+}
+
 fn snap_ref(v: u32) -> u32 {
     (v / REF_STEP).max(1) * REF_STEP
 }
@@ -293,6 +301,22 @@ mod tests {
         assert_eq!(validate_size(240, 1024), Err(ParamError::SideOutOfRange(240, 1024)));
         assert_eq!(validate_size(4112, 4096), Err(ParamError::TooLarge(4112, 4096)));
         assert_eq!(validate_size(256, 1552), Err(ParamError::TooElongated(256, 1552)));
+    }
+
+    #[test]
+    fn a_shape_is_the_same_at_every_tier_and_differs_from_the_others() {
+        let aspects = [(1, 1), (4, 5), (3, 4), (2, 3), (9, 16), (4, 3), (3, 2), (16, 9), (21, 9)];
+        let tiers = [1024, 2048, 4096];
+        for (i, a) in aspects.iter().enumerate() {
+            for (j, b) in aspects.iter().enumerate() {
+                for ta in tiers {
+                    for tb in tiers {
+                        let same = same_shape(size_for(a.0, a.1, ta), size_for(b.0, b.1, tb));
+                        assert_eq!(same, i == j, "{a:?} at {ta} and {b:?} at {tb}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -153,6 +153,16 @@ pub fn write_thumbnail(src: &Path, dest: &Path, height: u32) -> Result<()> {
     Ok(())
 }
 
+/// A JPEG of `src` with its longer side at most `side` px: small enough to
+/// send to an assistant, large enough for it to read the picture.
+pub fn preview_jpeg(src: &Path, side: u32) -> Result<Vec<u8>> {
+    let img = image::open(src)?;
+    let img = if img.width().max(img.height()) > side { img.resize(side, side, FilterType::Triangle) } else { img };
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    img.to_rgb8().write_to(&mut jpeg, image::ImageFormat::Jpeg)?;
+    Ok(jpeg.into_inner())
+}
+
 /// Writes a copy of `src` resized to exactly `w` x `h` as PNG.
 pub fn write_resized(src: &Path, dest: &Path, w: u32, h: u32) -> Result<()> {
     let img = image::open(src)?;
@@ -198,6 +208,27 @@ const MARK_LEAD: &str = "The selected area is the inside of the red rectangle. E
 /// quotation marks into the picture.)
 pub fn region_prompt(instruction: &str) -> String {
     format!("{MARK_LEAD} {}", instruction.replace(['\u{201C}', '\u{201D}'], "\""))
+}
+
+/// The instruction for drawing an image again in another shape, `aspect`
+/// being the new one, as in 9:16. The image is the model's first reference.
+/// (Without the sentence about filling the frame, a 4:3 advert made 9:16 kept
+/// its wide layout in a band across the middle, with dark fades above and
+/// below. The other way to a new shape, padding the picture to it and asking
+/// the model to fill the padding, does not work: grey or blurred, the padding
+/// came back as it was.)
+pub fn reshape_prompt(aspect: (u32, u32)) -> String {
+    let shape = match aspect.0.cmp(&aspect.1) {
+        std::cmp::Ordering::Less => "tall",
+        std::cmp::Ordering::Greater => "wide",
+        std::cmp::Ordering::Equal => "square",
+    };
+    let named = if shape == "square" { shape.to_string() } else { format!("{shape} {}:{}", aspect.0, aspect.1) };
+    format!(
+        "Image 1 remade as a {named} picture. Keep the same scene, the same objects, the same style and the exact wording of every text. \
+         Compose it for the {shape} shape: fill the whole frame from edge to edge with the scene, with no bars, borders or dark fades, \
+         and place and size the text so that it reads well in this shape."
+    )
 }
 
 /// Cuts the patch a region edit works on out of `source` and writes it to
@@ -331,6 +362,14 @@ pub fn paste_region(base: &RgbImage, edited_patch: &RgbImage, plan: &RegionPlan,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reshape_instruction_names_the_new_shape() {
+        assert!(reshape_prompt((9, 16)).starts_with("Image 1 remade as a tall 9:16 picture."));
+        assert!(reshape_prompt((16, 9)).starts_with("Image 1 remade as a wide 16:9 picture."));
+        assert!(reshape_prompt((1, 1)).starts_with("Image 1 remade as a square picture."));
+        assert!(reshape_prompt((1, 1)).contains("Compose it for the square shape: fill the whole frame"));
+    }
 
     #[test]
     fn a_region_instruction_names_the_selected_area_and_quotes_text_plainly() {

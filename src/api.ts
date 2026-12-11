@@ -1,7 +1,8 @@
 // One place for everything the UI asks of the Rust core. Outside Tauri (plain
 // `npm run dev` in a browser) a small in-memory mock stands in, so the
 // interface can be worked on without building the app.
-import type { GenerateRequest, Generation, JobState, Status, StudioEvent } from "./types";
+import type { GenerateRequest, Generation, JobState, Reshaped, Status, StudioEvent } from "./types";
+import { sameShape, sizeFor } from "./limits";
 
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -26,6 +27,8 @@ export interface Api {
   importImage(path: string): Promise<Generation>;
   /** Doubles an image's pixel size without changing its content. */
   upscale(id: string): Promise<Generation>;
+  /** A version of an image in another shape (redrawn by the model, `count` tries) or, in its own shape, at another size (resized as it is). */
+  reshape(id: string, aspect: [number, number], base: number, count: number): Promise<Reshaped>;
   reveal(id: string): Promise<void>;
   pickImages(): Promise<string[]>;
   onEvent(handler: Handler): Promise<() => void>;
@@ -54,6 +57,7 @@ async function tauriApi(): Promise<Api> {
     deleteGeneration: (id) => invoke("delete_generation", { id }),
     importImage: (path) => invoke("import_image", { path }),
     upscale: (id) => invoke("upscale", { id }),
+    reshape: (id, aspect, base, count) => invoke("reshape", { id, aspect, base, count }),
     reveal: (id) => invoke("reveal_in_finder", { id }),
     pickImages: async () => {
       const { open } = await import("@tauri-apps/plugin-dialog");
@@ -166,7 +170,7 @@ function mockApi(): Api {
     library.push({ id: uid(), created_at: now() - i * 60000, kind: "generate", prompt, width: w, height: h, seed: i + 3, steps: 12, model: "8bit", parent_id: null, references: [], path: url, thumb: url, seconds: 54, snapback: false, favorite: i === 0 });
   });
 
-  return {
+  const mock: Api = {
     status: async () => structuredClone(status),
     engineLog: async () => "mock engine: no log",
     setupEngine: async () => {
@@ -249,6 +253,18 @@ function mockApi(): Api {
       library.unshift(g);
       return g;
     },
+    reshape: async (id, aspect, base, count) => {
+      const source = library.find((x) => x.id === id);
+      if (!source) throw new Error("That image is no longer in the library.");
+      const [width, height] = sizeFor(aspect[0], aspect[1], base);
+      if (!sameShape([source.width, source.height], [width, height])) {
+        return { type: "queued", jobs: await mock.generate({ prompt: `Image 1 remade as a ${aspect[0]}:${aspect[1]} picture.`, parent_id: id, width, height, count, snapback: false }) };
+      }
+      const scale = Math.max(width, height) / Math.max(source.width, source.height);
+      const g: Generation = { ...source, id: uid(), created_at: now(), kind: "resize", prompt: `Resized from ${source.width} x ${source.height}`, width: Math.round(source.width * scale), height: Math.round(source.height * scale), seed: 0, steps: 0, model: "", parent_id: id, references: [], seconds: 0, snapback: false, favorite: false };
+      library.unshift(g);
+      return { type: "resized", generation: g };
+    },
     reveal: async () => {},
     pickImages: async () => ["/mock/reference.png"],
     onEvent: async (handler) => {
@@ -258,6 +274,7 @@ function mockApi(): Api {
     onFileDrop: async () => () => {},
     fileUrl: (path) => path,
   };
+  return mock;
 }
 
 let cached: Promise<Api> | null = null;

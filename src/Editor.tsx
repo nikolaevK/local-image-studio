@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { Api } from "./api";
 import type { Generation, JobState } from "./types";
 import { JobTile } from "./StudioView";
-import { MAX_AREA, SIDE_MAX } from "./limits";
+import { ASPECTS, MAX_AREA, SIDE_MAX, TIERS, sameShape, sizeFor } from "./limits";
 
 interface Props {
   api: Api;
@@ -17,13 +17,15 @@ interface Props {
   /** A new image that did not come from a job: add it to the library and open it. */
   onCreated: (g: Generation) => void;
   onDismissJob: (id: string) => void;
+  /** Largest image in pixels this Mac can draw. null: no limit. */
+  maxPixels: number | null;
   /** Largest image in pixels this Mac can edit at full size. null: no limit. */
   maxEditPixels: number | null;
   say: (kind: "ok" | "error", text: string) => void;
 }
 
-/** What an edit applies to: the whole image, or a part selected with a box or a brush. */
-type Tool = "whole" | "box" | "brush";
+/** What an edit applies to: the whole image, or a part selected with a box or a brush. "shape" makes a version in another shape or size instead. */
+type Tool = "whole" | "box" | "brush" | "shape";
 
 // Instructions that worked on the real model for one selected part. `|` marks
 // where the cursor goes.
@@ -93,12 +95,32 @@ export default function Editor(p: Props) {
   const paperScale = Math.min(1, 1024 / Math.max(g.width, g.height));
   const paperWidth = Math.round(g.width * paperScale);
   const paperHeight = Math.round(g.height * paperScale);
-  const selecting = tool !== "whole";
+  const selecting = tool === "box" || tool === "brush";
+  const shaping = tool === "shape";
 
   const choose = (next: Tool) => {
-    if (next === "whole") setPainted(false); // the canvas goes, and the selection with it
+    if (next === "whole" || next === "shape") setPainted(false); // the canvas goes, and the selection with it
     setTool(next);
   };
+
+  // Change shape. It starts on a shape other than the image's own, at the image's own size tier.
+  const [aspect, setAspect] = useState(() => ASPECTS.findIndex((a) => !sameShape([g.width, g.height], [a.w, a.h])));
+  const [tier, setTier] = useState(() => (g.width * g.height > 1536 * 1536 ? 1 : 0));
+  const shapeSize = (base: number) => sizeFor(ASPECTS[aspect].w, ASPECTS[aspect].h, base);
+  // The image's own shape at another size is resized as it is, evenly; another shape is drawn again by the model.
+  const resizing = sameShape([g.width, g.height], shapeSize(TIERS[tier].base));
+  const newSize = (base: number): [number, number] => {
+    const [w, h] = shapeSize(base);
+    const scale = Math.max(w, h) / Math.max(g.width, g.height);
+    return resizing ? [Math.round(g.width * scale), Math.round(g.height * scale)] : [w, h];
+  };
+  const [newW, newH] = newSize(TIERS[tier].base);
+  const sameSize = newW === g.width && newH === g.height;
+  const fitsMemory = (base: number) => {
+    const [w, h] = newSize(base);
+    return resizing || p.maxPixels === null || w * h <= p.maxPixels;
+  };
+  const tooBig = !fitsMemory(TIERS[tier].base);
 
   // Where on the canvas a pointer is, whatever size the image is shown at.
   const at = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -169,6 +191,19 @@ export default function Editor(p: Props) {
     }
   };
 
+  const reshape = async () => {
+    setBusy(true);
+    try {
+      const made = await api.reshape(g.id, [ASPECTS[aspect].w, ASPECTS[aspect].h], TIERS[tier].base, tries);
+      if (made.type === "resized") p.onCreated(made.generation);
+      else made.jobs.forEach((j) => awaited.current.add(j.id));
+    } catch (e) {
+      p.say("error", String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const upscale = async () => {
     setBusy(true);
     try {
@@ -192,7 +227,7 @@ export default function Editor(p: Props) {
         {chain.map((step, i) => (
           <button key={step.id} className={step.id === g.id ? "step on" : "step"} onClick={() => p.onOpen(step)} title={step.prompt}>
             <img src={api.fileUrl(step.thumb || step.path)} alt="" />
-            <span>{i === 0 ? (step.kind === "import" ? "Imported" : "Original") : step.kind === "upscale" ? "Upscaled 2×" : `Edit ${i}`}</span>
+            <span>{i === 0 ? (step.kind === "import" ? "Imported" : "Original") : step.kind === "upscale" ? "Upscaled 2×" : step.kind === "resize" ? "Resized" : `Edit ${i}`}</span>
           </button>
         ))}
         {[
@@ -259,6 +294,7 @@ export default function Editor(p: Props) {
               <button className={tool === "whole" ? "on" : ""} onClick={() => choose("whole")}>Whole image</button>
               <button className={tool === "box" ? "on" : ""} onClick={() => choose("box")} title="Drag a box around the part to change">Select a part</button>
               <button className={tool === "brush" ? "on" : ""} onClick={() => choose("brush")} title="Paint over the part to change">Paint a part</button>
+              <button className={shaping ? "on" : ""} onClick={() => choose("shape")} title="Make a version in another shape or size: 4:3 as 1:1 or 9:16, for example">Change shape</button>
             </div>
             {selecting &&
               PART_ACTIONS.map((a) => (
@@ -266,13 +302,19 @@ export default function Editor(p: Props) {
               ))}
           </div>
           <div className="muted hint">
-            {!selecting
+            {shaping
+              ? sameSize
+                ? "The image already has this shape and size."
+                : resizing
+                  ? "The image's own shape at another size: it is resized as it is, not drawn again."
+                  : "The model draws the picture again in the new shape, with the same scene and the same text. Things can move a little: ask for several tries and choose."
+              : !selecting
               ? "Small text or one detail to fix? Select that part: it is redrawn enlarged, and nothing else changes. To replace text, quote the old text and the new."
               : painted
                 ? "Only the selected part changes. The less you select, the larger it is redrawn: fix a long line of small text one sentence at a time."
                 : tool === "box" ? "Drag a box around the part to change." : "Paint over the part to change."}
           </div>
-          <textarea
+          {!shaping && <textarea
             ref={box}
             value={instruction}
             rows={2}
@@ -285,30 +327,51 @@ export default function Editor(p: Props) {
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) void apply();
             }}
-          />
+          />}
           <div className="composer-row">
-            {!selecting && (
+            {shaping && (
+              <>
+                <label className="chip select">
+                  <select value={aspect} onChange={(e) => setAspect(Number(e.target.value))} aria-label="New shape">
+                    {ASPECTS.map((a, i) => <option key={a.label} value={i}>{a.label}</option>)}
+                  </select>
+                </label>
+                <div className="seg chip-seg" role="group" aria-label="New size">
+                  {TIERS.map((t, i) => (
+                    <button key={t.label} className={tier === i ? "on" : ""} disabled={!fitsMemory(t.base)} title={fitsMemory(t.base) ? "" : "Needs more memory than this Mac has"} onClick={() => setTier(i)}>{t.label}</button>
+                  ))}
+                </div>
+                <span className={tooBig ? "warn-text size-note" : "muted size-note"}>{g.width}×{g.height} → {newW}×{newH}{tooBig ? " · needs more memory than this Mac has" : ""}</span>
+              </>
+            )}
+            {tool === "whole" && (
               <label className="check" title="Restore every pixel the edit did not change, so repeated edits do not drift">
                 <input type="checkbox" checked={snapback} onChange={(e) => setSnapback(e.target.checked)} />
                 Keep untouched pixels (snapback)
               </label>
             )}
-            {!selecting && p.maxEditPixels !== null && g.width * g.height > p.maxEditPixels && (
+            {tool === "whole" && p.maxEditPixels !== null && g.width * g.height > p.maxEditPixels && (
               <span className="muted">Larger than this Mac can edit at full size: the edit is made on a scaled-down copy. A selected part is edited at full detail.</span>
             )}
             <div className="grow" />
-            <div className="seg chip-seg" role="group" aria-label="Number of tries" title="The model does not always follow an instruction. Several tries give several results to choose from.">
-              {[1, 2, 4].map((n) => (
-                <button key={n} className={tries === n ? "on" : ""} onClick={() => setTries(n)}>{n}×</button>
-              ))}
-            </div>
-            <button className="primary" disabled={!instruction.trim() || busy} onClick={apply} title="⌘ Enter">{selecting ? "Apply to selection" : "Apply edit"}</button>
+            {!(shaping && resizing) && (
+              <div className="seg chip-seg" role="group" aria-label="Number of tries" title="The model does not always follow an instruction. Several tries give several results to choose from.">
+                {[1, 2, 4].map((n) => (
+                  <button key={n} className={tries === n ? "on" : ""} onClick={() => setTries(n)}>{n}×</button>
+                ))}
+              </div>
+            )}
+            {shaping ? (
+              <button className="primary" disabled={busy || sameSize || tooBig} onClick={reshape}>{resizing ? "Resize" : "Change shape"}</button>
+            ) : (
+              <button className="primary" disabled={!instruction.trim() || busy} onClick={apply} title="⌘ Enter">{selecting ? "Apply to selection" : "Apply edit"}</button>
+            )}
           </div>
         </div>
       </section>
 
       <aside className="details">
-        <div className="side-label">{g.kind === "edit" ? "Instruction" : g.kind === "import" ? "File" : g.kind === "upscale" ? "Upscale" : "Prompt"}</div>
+        <div className="side-label">{g.kind === "edit" ? "Instruction" : g.kind === "import" ? "File" : g.kind === "upscale" ? "Upscale" : g.kind === "resize" ? "Resize" : "Prompt"}</div>
         <p className="prompt-text">{g.prompt}</p>
         <dl>
           <dt>Size</dt><dd>{g.width} × {g.height}</dd>
