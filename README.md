@@ -10,25 +10,42 @@ manager plus a create and edit studio. No node graph.
   The worker loads weights from a local folder with the network switched off; only engine
   setup and model downloads go online.
 
-## Run it
+## Install it
+
+On an Apple Silicon Mac with the Xcode command line tools, Rust, Node.js 18+ and
+[uv](https://docs.astral.sh/uv/):
 
 ```bash
-./scripts/setup.sh     # checks Xcode tools, Rust, Node, uv; installs JS packages
-npm run app            # first build takes a few minutes
+git clone https://github.com/nikolaevK/local-image-studio.git
+cd local-image-studio
+./install.sh           # checks the tools, builds Local Studio.app, copies it to Applications
 ```
 
-Then, in the app:
+If a tool is missing, `install.sh` names it with the command that installs it, and stops.
+There is no prebuilt download: the app is built on the Mac it runs on, so macOS does not
+quarantine it. `AGENTS.md` has the same steps written for an AI agent to carry out, with the
+checks that confirm each one.
+
+Then open **Local Studio** and, in the app:
 
 1. **Models → Set up engine.** Creates a private Python environment in
    `~/Library/Application Support/com.localstudio.desktop/venv` and installs the engine into it:
    82 pinned, hash-checked packages (`worker/engine-requirements.txt`), then mflux at its pinned commit.
-   `./scripts/setup.sh --engine` does the same from the terminal.
-2. **Models → Download** a build. On a 64 GB Mac use **8-bit** (18.8 GB). The download is
-   pinned to one revision of the repo, takes only weights (safetensors), configs and the
-   tokenizer, and every file's hash is checked before the build counts as installed.
-   If Hugging Face refuses (the BF16 build is gated), open the repo page, accept the license,
-   and run `<venv>/bin/hf auth login` once.
+   `./install.sh --engine` does the same from the terminal.
+2. **Models → Download** a build. With 36 GB of memory or more use **8-bit** (18.8 GB). The
+   download is pinned to one revision of the repo, takes only weights (safetensors), configs
+   and the tokenizer, and every file's hash is checked before the build counts as installed.
+   If the app is quit or the network drops on the way, press Download again: files that
+   finished are kept. If Hugging Face refuses (the BF16 build is gated), open the repo page,
+   accept the license, and run `<venv>/bin/hf auth login` once.
 3. **Studio → describe an image → Generate.** Open any result to edit it.
+
+To work on the app from source instead of installing it:
+
+```bash
+./scripts/setup.sh     # checks the tools, installs JS packages
+npm run app            # first build takes a few minutes
+```
 
 To try the interface without a model: `npm run app:fake` (placeholder images, same code paths).
 
@@ -179,7 +196,22 @@ Verified on 2026-12-10 and 2026-12-11 on an Apple M5 Max with 64 GB, macOS 27.2,
   IDEOGRAM_STUDIO_PYTHON="$HOME/Library/Application Support/com.localstudio.desktop/venv/bin/python3" \
       cargo test -p studio-core --test real_model -- --ignored --nocapture --test-threads=1
   ```
-- **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 16 unit tests
+- **A first install, from nothing** (2026-12-11). A fresh clone of this repo was built with
+  `./install.sh` (254 crates; the app landed in Applications). A copy of that build with its
+  own empty data folder and an empty model cache was then opened the way Finder opens an app
+  and taken through the first run by mouse: **Set up engine** ("Engine is ready."),
+  **Download** on the 4-bit build, **Generate**. The download was started over files left by
+  an interrupted attempt: they were cleared, the finished file among them was kept, and the
+  percentage followed the bytes on disk without stepping back (it moves in bursts: up to 20 s
+  without change, then a jump). It ended with 19 files and 10,723,186,707 bytes, the size the
+  Hub lists for that revision, every hash checked, and the app switched to the build by
+  itself. The first image (1024 x 1024, 12 steps) took 29 s. This is also the only run of
+  the 4-bit build, and of the download filter as it now stands: the 8-bit build on this Mac
+  was fetched before the filter was narrowed, and holds three files more than a download
+  today would (a README, `osaurus.json`, a scheduler config the engine does not read).
+  All four pinned revisions were also looked up on the Hub: each is its repo's head, and the
+  files the filter selects add up to 18.84, 14.78, 10.72 and 35.03 GB.
+- **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 17 unit tests
   and 6 end-to-end tests that drive the real worker process, protocol, queue, SQLite store,
   snapback, part edits, upscale and cancel. On a Mac whose `python3` has no Pillow, point
   `IDEOGRAM_STUDIO_PYTHON` at the engine's Python as above.
@@ -206,10 +238,14 @@ a job to low memory mode when that is what makes it fit, scales an edit's source
 that is not enough, and refuses a chosen size that cannot fit. On this Mac that allows images
 up to about 2816 x 2816 and full-size edits up to about 2112 x 2112.
 
-**Not verified:** the 6-bit, 4-bit and BF16 builds (their revisions are pinned, nothing was
-downloaded or run; BF16 is gated behind Ideogram's license page); any Mac other than this one,
-so the memory estimates for smaller Macs are extrapolated from the 8-bit measurements;
-4K output (no memory for it here); the `.dmg` target and code signing.
+**Not verified:** the 6-bit and BF16 builds (their revisions are pinned and exist, nothing was
+downloaded or run; BF16 is gated behind Ideogram's license page, and keeps its license in a
+`model_licenses/` folder that the download filter does not take); the 4-bit build beyond one image; any Mac other
+than this one, so the memory estimates for smaller and larger Macs are extrapolated from the
+8-bit measurements; a Mac that has never had the build tools or the engine's packages on it
+(the rehearsal above reused this Mac's downloaded crates and Python packages); 4K output (no
+memory for it here); the `.dmg` target, and signing with a Developer ID (the app is signed
+ad hoc, which is enough for a Mac that builds it itself).
 
 `scripts/spike.py` is the original stand-alone benchmark. It takes a repo name or a folder;
 give it the verified snapshot folder under `~/.cache/huggingface/hub/` to stay on the checked files.
@@ -230,7 +266,9 @@ src-tauri/            Tauri shell: commands and events only
 src/                  React interface (api.ts has a browser mock for `npm run dev`; justify.ts lays out the gallery's rows)
 worker/worker.py      MLX worker (also compiled into the app binary)
 worker/engine-requirements.txt   the engine's dependencies, pinned with hashes (also compiled in)
+install.sh            build the app and copy it to Applications (runs scripts/setup.sh --install)
 scripts/              setup.sh, spike.py
+AGENTS.md             install, check and development instructions for an AI agent (CLAUDE.md points to it)
 ```
 
 The plan called for six small crates. They are modules of one crate for now; each module has
