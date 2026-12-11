@@ -667,22 +667,28 @@ impl Studio {
 
         let rt = i.rt.clone();
         rt.spawn(async move {
+            let dir = models::repo_cache_dir(build.repo);
+            if !i.cfg.fake {
+                // The placeholder engine downloads nothing and must leave the real cache alone.
+                models::remove_partial_downloads(&dir);
+            }
             let done = Arc::new(AtomicBool::new(false));
             let poller = {
                 let (i, done) = (i.clone(), done.clone());
                 tokio::spawn(async move {
                     let expected = build.download_gb as f64 * 1e9;
-                    let dir = models::repo_cache_dir(build.repo);
                     while !done.load(Ordering::SeqCst) {
                         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
                         let dir = dir.clone();
-                        let size = tokio::task::spawn_blocking(move || models::dir_size(&dir)).await.unwrap_or(0);
+                        let size =
+                            tokio::task::spawn_blocking(move || models::downloaded_bytes(&dir)).await.unwrap_or(0);
                         let progress = ((size as f64 / expected) as f32).clamp(0.0, 0.99);
                         if let Some(state) = i.downloads.lock().unwrap().get_mut(build.id) {
                             if !state.downloading {
                                 break;
                             }
-                            state.progress = progress;
+                            // A finished file changes places on disk; never show that as a step back.
+                            state.progress = state.progress.max(progress);
                         }
                         i.emit_model(build);
                     }

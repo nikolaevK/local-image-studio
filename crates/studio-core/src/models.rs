@@ -123,21 +123,64 @@ pub fn snapshot_dir(build: &ModelBuild) -> PathBuf {
     repo_cache_dir(build.repo).join("snapshots").join(build.revision)
 }
 
-/// Bytes on disk under `dir`, counting files once (the HF cache symlinks
-/// snapshots to blobs, so symlinks are skipped).
-pub fn dir_size(dir: &Path) -> u64 {
-    let mut total = 0;
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+/// Bytes of a repo that are on disk, finished or still arriving: what a
+/// download's progress is measured by. `repo_dir` is `repo_cache_dir(repo)`.
+///
+/// Everything a download writes passes through the repo's `blobs` folder. A
+/// file grows there as `<name>.<id>.incomplete`. Once it is complete the hub
+/// client (1.x) moves a large file into a store shared by every repo,
+/// `<cache>/blobs`, and leaves a link to it in the repo's folder, so links
+/// are followed: skipping them made the count fall each time a file finished.
+pub fn downloaded_bytes(repo_dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(repo_dir.join("blobs")) else { return 0 };
+    rd.flatten().filter_map(|e| std::fs::metadata(e.path()).ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+}
+
+/// Removes what an interrupted download left in a repo's `blobs` folder. The
+/// hub client gives every attempt's partial files new names and cannot resume
+/// them, so after a quit in the middle of a download they only take up disk
+/// space (gigabytes of it) and would count towards the next attempt's progress.
+pub fn remove_partial_downloads(repo_dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(repo_dir.join("blobs")) else { return };
     for entry in rd.flatten() {
-        let Ok(meta) = entry.path().symlink_metadata() else { continue };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            total += dir_size(&entry.path());
-        } else {
-            total += meta.len();
+        if entry.file_name().to_string_lossy().ends_with(".incomplete") {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
-    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cache folder laid out the way huggingface_hub 1.33 leaves it part of
+    /// the way through a download: one small file, one finished weight file
+    /// (moved to the shared store, linked from the repo) and one arriving.
+    #[test]
+    fn download_progress_counts_finished_files_in_the_shared_store() {
+        let cache = std::env::temp_dir().join(format!("studio-models-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let repo = cache.join("models--Someone--Some-Model");
+        let (blobs, store) = (repo.join("blobs"), cache.join("blobs").join("ab"));
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(repo.join("snapshots").join("rev")).unwrap();
+
+        std::fs::write(blobs.join("smallconfig"), vec![0u8; 100]).unwrap();
+        std::fs::write(store.join("abfinished"), vec![0u8; 5000]).unwrap();
+        std::os::unix::fs::symlink("../../blobs/ab/abfinished", blobs.join("finished")).unwrap();
+        std::fs::write(blobs.join("arriving.1b1ef2eb.incomplete"), vec![0u8; 700]).unwrap();
+        // The snapshot links to the same blobs and must not be counted again.
+        std::os::unix::fs::symlink("../../blobs/finished", repo.join("snapshots/rev/weights.safetensors")).unwrap();
+
+        assert_eq!(downloaded_bytes(&repo), 100 + 5000 + 700);
+
+        // After a quit mid-download only the unusable partial file goes.
+        remove_partial_downloads(&repo);
+        assert_eq!(downloaded_bytes(&repo), 100 + 5000);
+        assert!(blobs.join("finished").exists() && blobs.join("smallconfig").exists());
+
+        assert_eq!(downloaded_bytes(&cache.join("models--Not--Downloaded")), 0);
+        let _ = std::fs::remove_dir_all(&cache);
+    }
 }
