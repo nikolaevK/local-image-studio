@@ -107,8 +107,6 @@ export default function StudioView(p: Props) {
     return () => watch.disconnect();
   }, []);
   const rows = justify(tiles.map((t) => ("path" in t ? shape(t) : 1)), width, ROW_HEIGHT, GAP);
-  const tokens = p.references.reduce((sum, r) => sum + referenceTokens(...capReference(r.width, r.height, w * h)), 0);
-  const overBudget = tokens > REF_TOKEN_BUDGET;
 
   const submit = async () => {
     if (!prompt.trim() || busy || tooBig) return;
@@ -217,21 +215,7 @@ export default function StudioView(p: Props) {
 
       <div className="composer">
         {p.references.length > 0 && (
-          <div className="refs">
-            {p.references.map((r, i) => (
-              <div className="ref" key={r.id} title={`Call this "image ${i + 1}" in the prompt`}>
-                <img src={api.fileUrl(r.thumb || r.path)} alt="" />
-                <span className="ref-n">{i + 1}</span>
-                <button className="ref-x" onClick={() => p.setReferences((prev) => prev.filter((x) => x.id !== r.id))} aria-label="Remove reference">×</button>
-              </div>
-            ))}
-            <div className="ref-meter" title="The model accepts 20,480 reference tokens in total (one per 32×32 px)">
-              <div className="bar thin"><div className={overBudget ? "bar-fill warn" : "bar-fill"} style={{ width: `${Math.min(100, (tokens / REF_TOKEN_BUDGET) * 100)}%` }} /></div>
-              <span className={overBudget ? "warn-text" : "muted"}>
-                {tokens.toLocaleString()} / {REF_TOKEN_BUDGET.toLocaleString()} reference tokens{overBudget ? " · will be scaled down to fit" : ""}
-              </span>
-            </div>
-          </div>
+          <ReferenceChips api={api} references={p.references} first={1} outputArea={w * h} onRemove={(r) => p.setReferences((prev) => prev.filter((x) => x.id !== r.id))} />
         )}
         <textarea
           value={prompt}
@@ -270,6 +254,34 @@ export default function StudioView(p: Props) {
             Generate
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Attached reference images as numbered chips, with the meter of the model's
+ * token budget. `first` is the number the first chip has in a prompt: 1, or 2
+ * in the editor, where the image being edited is image 1 and costs `image` tokens.
+ */
+export function ReferenceChips(p: { api: Api; references: Generation[]; first: number; outputArea: number; image?: Generation; onRemove: (g: Generation) => void }) {
+  const cost = (r: Generation) => referenceTokens(...capReference(r.width, r.height, p.outputArea));
+  const tokens = p.references.reduce((sum, r) => sum + cost(r), p.image ? cost(p.image) : 0);
+  const overBudget = tokens > REF_TOKEN_BUDGET;
+  return (
+    <div className="refs">
+      {p.references.map((r, i) => (
+        <div className="ref" key={r.id} title={`Call this "image ${i + p.first}" in the prompt`}>
+          <img src={p.api.fileUrl(r.thumb || r.path)} alt="" />
+          <span className="ref-n">{i + p.first}</span>
+          <button className="ref-x" onClick={() => p.onRemove(r)} aria-label="Remove reference">×</button>
+        </div>
+      ))}
+      <div className="ref-meter" title="The model accepts 20,480 reference tokens in total (one per 32×32 px)">
+        <div className="bar thin"><div className={overBudget ? "bar-fill warn" : "bar-fill"} style={{ width: `${Math.min(100, (tokens / REF_TOKEN_BUDGET) * 100)}%` }} /></div>
+        <span className={overBudget ? "warn-text" : "muted"}>
+          {tokens.toLocaleString()} / {REF_TOKEN_BUDGET.toLocaleString()} reference tokens{overBudget ? " · will be scaled down to fit" : ""}
+        </span>
       </div>
     </div>
   );

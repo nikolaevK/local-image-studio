@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getApi, type Api } from "./api";
 import type { Generation, JobState, Status } from "./types";
 import StudioView from "./StudioView";
@@ -16,6 +16,14 @@ export default function App() {
   const [view, setView] = useState<View>("studio");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [references, setReferences] = useState<Generation[]>([]);
+  // References attached to edits. They stay while the editor is open, from one
+  // step of a chain to the next, and go when it closes.
+  const [editReferences, setEditReferences] = useState<Generation[]>([]);
+  const editing = useRef(false);
+  editing.current = selectedId !== null && view !== "models";
+  useEffect(() => {
+    if (selectedId === null) setEditReferences([]);
+  }, [selectedId]);
   const [setupLog, setSetupLog] = useState<string[]>([]);
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
@@ -83,7 +91,8 @@ export default function App() {
           try {
             const g = await a.importImage(path);
             setGenerations((prev) => [g, ...prev]);
-            setReferences((prev) => (prev.length < 5 ? [...prev, g] : prev));
+            // A dropped file goes to the composer that is on screen.
+            (editing.current ? setEditReferences : setReferences)((prev) => (prev.length < 5 ? [...prev, g] : prev));
           } catch (e) {
             say("error", String(e));
           }
@@ -108,6 +117,7 @@ export default function App() {
     await api.deleteGeneration(g.id);
     setGenerations((prev) => prev.filter((x) => x.id !== g.id).map((x) => (x.parent_id === g.id ? { ...x, parent_id: null } : x)));
     setReferences((prev) => prev.filter((x) => x.id !== g.id));
+    setEditReferences((prev) => prev.filter((x) => x.id !== g.id));
     if (selectedId === g.id) setSelectedId(null);
   };
 
@@ -183,6 +193,9 @@ export default function App() {
               setSelectedId(g.id);
             }}
             onDismissJob={dismissJob}
+            references={editReferences}
+            setReferences={setEditReferences}
+            onImported={(g) => setGenerations((prev) => [g, ...prev])}
             maxPixels={status.max_pixels}
             maxEditPixels={status.max_edit_pixels}
             say={say}

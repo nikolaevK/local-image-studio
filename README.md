@@ -66,10 +66,11 @@ To try the interface without a model: `npm run app:fake` (placeholder images, sa
 | Upscale 2x for small text | Built. Resamples the picture (nothing in it changes), so text fixed afterwards keeps twice the pixels |
 | Before / after compare slider, edit chain strip, branches, other versions of the same step | Built |
 | Reference images with a live token meter; automatic scale-down to the 20,480 token budget | Built. Chips are numbered the way a prompt refers to them ("image 1", "image 2"). A reference is read at the size of the picture being made (at least a megapixel), which is what makes this fast |
+| Reference images for an edit: **＋ Reference** in the editor attaches library images or files | Built. The image being edited is "image 1", the attached ones "image 2", "image 3"…, up to five. They work with a whole-image edit and with a selected part, and stay attached from one step of an edit chain to the next until the editor is closed |
 | Job queue with step progress and cancel | Built. Cancel takes about 0.2 s; the next job reloads the model (about 3 s) |
 | Library: favorites, delete, show in Finder, full recipe per image | Built. The gallery sets pictures of any shape in rows that fill the window, uncropped and in order (`src/justify.ts`); the star on a tile marks a favorite without opening it |
 | Model manager: RAM fit, pinned and verified download with progress, switch build, low memory mode, unload | Built |
-| Drag image files onto the window to import them as references | Built. Imports apply the camera's rotation and flatten transparency onto white |
+| Drag image files onto the window to import them as references | Built. With the editor open they are attached to the edit. Imports apply the camera's rotation and flatten transparency onto white |
 
 Not built: expanding a picture beyond its edges while keeping every existing pixel (padding
 it, grey or blurred, and asking the model to continue the scene left the padding as it was;
@@ -112,6 +113,15 @@ real model (`imageops::region_prompt` and `PART_ACTIONS` in `src/Editor.tsx` say
 
 Any other instruction can be typed: "Make the mug bright orange", "Add the text "NEW" in
 bold amber capitals".
+
+**＋ Reference** attaches other pictures to an edit, from the library or from files. The
+picture being edited is "image 1" and the attached ones are "image 2", "image 3"…, so an
+instruction can say `The robot holds a small glass vial like the one in image 2`. To put
+something from a reference into one place, select that place: with only the robot's hands
+selected, the vial was drawn into them and nothing else changed, where the same request
+as a whole-image edit replaced the whole panel with the vial (2 of 2 tries). With a
+reference attached, keep the selection clear of the picture's edge (see "What has and has
+not been verified").
 
 The model does not always do what it is told, and nothing in the result says so. That is
 what the **1x / 2x / 4x tries** control is for: each try uses another seed, and the results
@@ -344,6 +354,18 @@ Verified on 2026-12-10 and 2026-12-11 on an Apple M5 Max with 64 GB, macOS 27.2,
   over the cup. The 4:3 advert at 2K came back resized to 2368 x 1760 in 0.2 s, and its own
   shape and size were refused with a message. In the window, **Change shape** on the 4:3
   advert with the shape it starts on (1:1) drew the square version in 42 s and opened it.
+
+  *References in the editor.* In the window of a test build, on an 880 x 1184 comic page
+  with a product photograph attached through **＋ Reference** (one run each, 76 to 79 s).
+  As a whole-image edit, "the robot holds up a small glass vial like the one in image 2"
+  drew the vial from the photograph, but in place of the whole panel; the other three
+  panels did not change. With the robot's hands selected, the vial was drawn into them
+  and 4% of the picture's pixels changed, all inside the selection. With a selection that
+  ran to the picture's right and bottom edges, the result had a red rectangle in it: there
+  the rectangle that marks the selection for the model cannot be drawn on all four sides,
+  and the model drew one of its own inside the selection. The same selection without a
+  reference came back clean (one run, 46 s). The instruction was put into the box by the
+  test build, since text could not be typed into its window from outside.
 - **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 20 unit tests
   and 11 end-to-end tests that drive the real worker process, protocol, queue, SQLite store,
   snapback, part edits, upscale, cancel, Change shape, and the MCP server through the
@@ -375,7 +397,10 @@ a job to low memory mode when that is what makes it fit, scales an edit's source
 that is not enough, and refuses a chosen size that cannot fit. On this Mac that allows images
 up to about 2816 x 2816 and full-size edits up to about 2112 x 2112.
 
-**Not verified:** a tool call from Claude Desktop (version 19.9903 started the server from
+**Not verified:** a file dropped on the window while the editor is open, and **From a
+file…** in the editor's reference list (the list of library images is what was used; the
+file button was pressed in the browser preview, which has no engine); more than one
+reference attached to an edit; a tool call from Claude Desktop (version 19.9903 started the server from
 the entry above and listed its tools, by its own log; no image was made from it yet); Codex
 and the ChatGPT desktop app as clients of the MCP server (their entry follows OpenAI's
 documentation; Claude Code and the official Python client are what was run); choosing another shape from the list in the built app's window (there the

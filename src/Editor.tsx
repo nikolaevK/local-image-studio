@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { Api } from "./api";
 import type { Generation, JobState } from "./types";
-import { JobTile } from "./StudioView";
+import { JobTile, ReferenceChips } from "./StudioView";
 import { ASPECTS, MAX_AREA, SIDE_MAX, TIERS, sameShape, sizeFor } from "./limits";
 
 interface Props {
@@ -17,6 +17,11 @@ interface Props {
   /** A new image that did not come from a job: add it to the library and open it. */
   onCreated: (g: Generation) => void;
   onDismissJob: (id: string) => void;
+  /** Images attached to edits as further references: "image 2", "image 3"… The image being edited is image 1. */
+  references: Generation[];
+  setReferences: (update: (prev: Generation[]) => Generation[]) => void;
+  /** A file brought into the library as a reference. */
+  onImported: (g: Generation) => void;
   /** Largest image in pixels this Mac can draw. null: no limit. */
   maxPixels: number | null;
   /** Largest image in pixels this Mac can edit at full size. null: no limit. */
@@ -97,6 +102,22 @@ export default function Editor(p: Props) {
   const paperHeight = Math.round(g.height * paperScale);
   const selecting = tool === "box" || tool === "brush";
   const shaping = tool === "shape";
+
+  // Further references for the edit, chosen from the library or from files.
+  const references = p.references.filter((r) => r.id !== g.id);
+  const [picking, setPicking] = useState(false);
+  const attach = (r: Generation) => p.setReferences((prev) => (prev.length < 5 && !prev.some((x) => x.id === r.id) ? [...prev, r] : prev));
+  const attachFiles = async () => {
+    try {
+      for (const path of await api.pickImages()) {
+        const imported = await api.importImage(path);
+        p.onImported(imported);
+        attach(imported);
+      }
+    } catch (e) {
+      p.say("error", String(e));
+    }
+  };
 
   const choose = (next: Tool) => {
     if (next === "whole" || next === "shape") setPainted(false); // the canvas goes, and the selection with it
@@ -181,7 +202,14 @@ export default function Editor(p: Props) {
     if (selecting && !painted) return p.say("error", "Select the part to change first: drag over it on the image.");
     setBusy(true);
     try {
-      const jobs = await api.generate({ prompt: instruction, parent_id: g.id, snapback, count: tries, selection: await selection() });
+      const jobs = await api.generate({
+        prompt: instruction,
+        parent_id: g.id,
+        references: references.length > 0 ? references.map((r) => r.path) : undefined,
+        snapback,
+        count: tries,
+        selection: await selection(),
+      });
       jobs.forEach((j) => awaited.current.add(j.id));
       setInstruction("");
     } catch (e) {
@@ -309,11 +337,36 @@ export default function Editor(p: Props) {
                   ? "The image's own shape at another size: it is resized as it is, not drawn again."
                   : "The model draws the picture again in the new shape, with the same scene and the same text. Things can move a little: ask for several tries and choose."
               : !selecting
-              ? "Small text or one detail to fix? Select that part: it is redrawn enlarged, and nothing else changes. To replace text, quote the old text and the new."
+              ? references.length > 0
+                ? 'This picture is image 1. Call the attached ones "image 2", "image 3"… in the instruction and say what to take from them. Each one adds time.'
+                : "Small text or one detail to fix? Select that part: it is redrawn enlarged, and nothing else changes. To replace text, quote the old text and the new."
               : painted
                 ? "Only the selected part changes. The less you select, the larger it is redrawn: fix a long line of small text one sentence at a time."
                 : tool === "box" ? "Drag a box around the part to change." : "Paint over the part to change."}
+            {selecting && references.length > 0 && ' Call the attached pictures "image 2", "image 3"… in the instruction.'}
           </div>
+          {!shaping && picking && (
+            <div className="ref-pick" role="group" aria-label="Images to attach as references">
+              <button className="chip" onClick={attachFiles}>From a file…</button>
+              {p.generations
+                .filter((x) => x.id !== g.id && !references.some((r) => r.id === x.id))
+                .map((x) => (
+                  <button key={x.id} className="ref" title={x.prompt} disabled={references.length >= 5} onClick={() => attach(x)}>
+                    <img src={api.fileUrl(x.thumb || x.path)} alt={x.prompt.slice(0, 80)} loading="lazy" />
+                  </button>
+                ))}
+            </div>
+          )}
+          {!shaping && references.length > 0 && (
+            <ReferenceChips
+              api={api}
+              references={references}
+              first={2}
+              outputArea={selecting ? 1024 * 1024 : g.width * g.height}
+              image={g}
+              onRemove={(r) => p.setReferences((prev) => prev.filter((x) => x.id !== r.id))}
+            />
+          )}
           {!shaping && <textarea
             ref={box}
             value={instruction}
@@ -343,6 +396,9 @@ export default function Editor(p: Props) {
                 </div>
                 <span className={tooBig ? "warn-text size-note" : "muted size-note"}>{g.width}×{g.height} → {newW}×{newH}{tooBig ? " · needs more memory than this Mac has" : ""}</span>
               </>
+            )}
+            {!shaping && (
+              <button className="chip" aria-expanded={picking} onClick={() => setPicking(!picking)} title="Attach images from the library or from files for the edit to draw from (or drop files on the window)">＋ Reference</button>
             )}
             {tool === "whole" && (
               <label className="check" title="Restore every pixel the edit did not change, so repeated edits do not drift">
