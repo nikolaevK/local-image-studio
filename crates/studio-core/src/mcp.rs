@@ -25,7 +25,7 @@ use tokio::net::UnixStream;
 /// prompt says and no more, so most of this is about writing the prompt.
 const INSTRUCTIONS: &str = r#"Local Studio makes and edits images on this Mac with the model the person chose in the app, Ideogram 4.6 Dev or Qwen-Image-2.1 (studio_status says which). Every image lands in the app's library, where the person sees it too.
 
-Writing the prompt is your job. The model draws what the prompt describes and does not expand a brief: "make an ad for this vial" returns a picture of the vial. Describe the finished picture instead: the subject, the setting, the composition, the light, the style and, for a design, the layout, the colours and the lettering. Put every piece of text the picture should show in "double quotes". Three to six sentences is a good length.
+Writing the prompt is your job. The model draws what the prompt describes and does not expand a brief: "make an ad for this vial" returns a picture of the vial. Describe the finished picture instead: the subject, the setting, the composition, the light, the style and, for a design, the layout, the colours and the lettering. Put every piece of text the picture should show in "double quotes" (“curly” ones work as well). Three to six sentences is a good length.
 
 To use a picture of the person's (a product photo, a logo), bring it in with import_image, pass its id in reference_image_ids and call it "image 1" in the prompt, "image 2" for the next. Say what to take from it and where it goes.
 
@@ -112,7 +112,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Lists the library's images, newest first: id, size, prompt and file. It returns no pictures; use get_image to look at one.",
+        description = "Lists the library's images, newest first, one line each: id, what it is, size, age and the start of its prompt. It returns no pictures; use get_image to look at one and to read its whole prompt.",
         annotations(title = "List images", read_only_hint = true, open_world_hint = false)
     )]
     async fn list_images(&self, Parameters(arguments): Parameters<ListArgs>) -> CallToolResult {

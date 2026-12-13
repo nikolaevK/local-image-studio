@@ -203,7 +203,7 @@ The assistant gets eight tools:
 | `edit_image` | A library image changed by instruction; the original is kept |
 | `change_shape` | A library image in another shape or size (see "Changing shape and size") |
 | `wait_for_images` | Collects images that were not finished when an earlier call answered |
-| `list_images`, `get_image` | The library as a list, and one image to look at |
+| `list_images`, `get_image` | The library as a list, one line an image, and one image to look at with its whole prompt |
 | `import_image` | Copies an image file on this Mac into the library, to edit it or use it as a reference |
 
 Deleting images, engine setup, model downloads and settings are not offered: those stay with
@@ -262,6 +262,23 @@ Things to know:
   LM Studio nor Bionic running, `lms` starts LM Studio's background service.
 - **A picture started in the window is not covered.** The language model is unloaded only
   for a call the assistant makes.
+- **Bionic shows its model little of this server.** Its model reaches every MCP tool through
+  one of Bionic's own, `call_mcp_tool(mcp_name, tool_name, params_json)`, and is given the
+  tools' names and argument names; it reads a tool's description only if it asks for it, and
+  the one text it always has is the description typed into Bionic's MCP entry. So say there
+  what matters, for example: "Makes and edits images on this Mac with the Local Studio app.
+  In a prompt, put the text a picture should show in “curly quotes”, never straight ones:
+  params_json must stay valid JSON."
+- **Why curly quotes.** `params_json` is a JSON string the model writes itself. In the
+  sessions looked at (Qwen4 35B, 2026-12-12 and 13), 7 of 36 drawing calls were rejected by
+  Bionic before they reached the app, each at a straight quote around lettering that the
+  model had not escaped. The server takes “curly” quotes and gives the image model straight
+  ones.
+- **A local model can stop by itself.** In the same sessions six turns ended with no answer
+  and no call: the model had written its tool call inside its reasoning, where Bionic does
+  not run it. Nothing in this server causes or prevents that. `list_images` used to add to
+  the load (up to 50,000 characters a call, cut off by Bionic); it now answers with one line
+  an image.
 
 ## Changing shape and size
 
@@ -495,7 +512,7 @@ Verified on 2026-12-10 and 2026-12-11 on an Apple M5 Max with 64 GB, macOS 27.2,
   measurements); text typed into the test build's window from outside arrived cut short, so
   the window's own Generate ran on the two words that did arrive and the fuller prompts went
   through the assistant's tools.
-- **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 22 unit tests
+- **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 23 unit tests
   and 13 end-to-end tests that drive the real worker process, protocol, queue, SQLite store,
   snapback, part edits, upscale, cancel, Change shape, and the MCP server through the
   official Rust client (with and without the handshake, an image collected by a second

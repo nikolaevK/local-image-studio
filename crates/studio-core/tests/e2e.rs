@@ -562,12 +562,14 @@ async fn an_assistant_generates_and_edits_through_mcp() {
     let from_reference = tool(
         &client,
         "generate_image",
-        serde_json::json!({ "prompt": "The vial from image 1 on a marble shelf", "reference_image_ids": [reference] }),
+        serde_json::json!({ "prompt": "The vial from image 1 on a marble shelf, labelled “PURE”", "reference_image_ids": [reference] }),
     )
     .await;
     assert_eq!(from_reference.is_error, Some(false), "{}", text(&from_reference));
     let drawn = studio.generation(&image_id(&text(&from_reference))).unwrap().unwrap();
     assert_eq!((drawn.width, drawn.height), (640, 800));
+    // Lettering given in curly quotes reaches the model in straight ones.
+    assert!(drawn.prompt.ends_with("labelled \"PURE\""), "{}", drawn.prompt);
     assert_eq!(drawn.references, vec![studio.generation(&reference).unwrap().unwrap().path]);
 
     // An edit: two tries, both shown, both children of the first image.
@@ -612,7 +614,12 @@ async fn an_assistant_generates_and_edits_through_mcp() {
     for id in [&first.id, &reference, &drawn.id, &children[0].id, &children[1].id] {
         assert!(text(&listed).contains(id.as_str()), "{id} missing from {}", text(&listed));
     }
-    assert!(text(&listed).contains("Prompt: A matte black ceramic cup on pale grey paper"));
+    // One line an image, and the folder of the files once.
+    assert_eq!(text(&listed).lines().count(), 6, "{}", text(&listed));
+    assert!(text(&listed).contains(&format!("{} | generated | {w} x {h} | just now | A matte black ceramic cup on pale grey paper", first.id)));
+    assert!(text(&listed).contains(&format!("{} | edit of {}", children[0].id, first.id)), "{}", text(&listed));
+    assert!(text(&listed).lines().next().unwrap().contains(dir.join("library").to_str().unwrap()));
+    assert!(text(&tool(&client, "list_images", serde_json::json!({ "limit": 2 })).await).ends_with("list_images with offset 2."));
     let one = tool(&client, "get_image", serde_json::json!({ "image_id": children[0].id })).await;
     assert_eq!(pictures(&one).len(), 1);
     assert!(text(&one).contains("Instruction: Make the cup glossy cobalt blue"));
@@ -624,7 +631,7 @@ async fn an_assistant_generates_and_edits_through_mcp() {
         ("generate_image", serde_json::json!({ "prompt": "a cup", "reference_image_ids": ["nope"] }), "no image with id nope"),
         ("edit_image", serde_json::json!({ "image_id": "nope", "instruction": "bluer" }), "no image with id nope"),
         ("get_image", serde_json::json!({ "image_id": "nope" }), "no image with id nope"),
-        ("import_image", serde_json::json!({ "path": dir.join("missing.png") }), "No such file"),
+        ("import_image", serde_json::json!({ "path": dir.join("missing.png") }), "There is no file at"),
         ("wait_for_images", serde_json::json!({ "job_ids": ["nope"] }), "no job or image with id nope"),
         ("change_shape", serde_json::json!({ "image_id": first.id, "aspect_ratio": "16:9" }), "already has this shape and size"),
         ("change_shape", serde_json::json!({ "image_id": first.id, "aspect_ratio": "tall" }), "aspect_ratio must look like"),

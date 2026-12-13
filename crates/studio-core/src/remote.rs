@@ -17,7 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -70,7 +70,9 @@ impl Reply {
 pub struct GenerateArgs {
     /// A full description of the finished picture: subject, setting, composition, light and
     /// style; for a design also the layout, colours and lettering. Put every piece of text the
-    /// picture should show in "double quotes". Call reference images "image 1", "image 2".
+    /// picture should show in quotes, "straight" or “curly”: if you write these arguments as a
+    /// JSON string yourself, use curly ones, which need no escaping. Call reference images
+    /// "image 1", "image 2".
     pub prompt: String,
     /// Shape as "W:H", for example "1:1", "4:5", "9:16" or "16:9". Default "1:1". With
     /// reference images and neither this nor `size` given, the picture takes the first
@@ -98,7 +100,8 @@ pub struct EditArgs {
     /// Id of the library image to change. The result is a new image; this one is kept.
     pub image_id: String,
     /// One change, and what to keep, for example: make the mug glossy cobalt blue, keep
-    /// everything else the same. To replace text, quote the old text and the new.
+    /// everything else the same. To replace text, quote the old text and the new, in "straight"
+    /// or “curly” quotes.
     pub instruction: String,
     /// How many tries to make, 1 to 4, each with its own seed. Default 1.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -275,7 +278,11 @@ async fn answer(studio: &Studio, request: Call, patience: Duration) -> Result<Re
         }
         "import_image" => {
             let ImportArgs { path } = args(request.arguments)?;
-            let image = studio.import_image(PathBuf::from(path)).await?;
+            let path = PathBuf::from(path);
+            if !path.is_file() {
+                return Err(Error::Other(format!("There is no file at {}. Give the absolute path of an image file on this Mac.", path.display())));
+            }
+            let image = studio.import_image(path).await?;
             // The app's window learns of new images through this event.
             studio.announce(&image);
             let text = format!("{}\nUse this id in reference_image_ids, or as image_id in edit_image.", describe(&image, false));
@@ -319,7 +326,7 @@ async fn generate(studio: &Studio, a: GenerateArgs, patience: Duration) -> Resul
         false => Some(output_size(a.aspect_ratio.as_deref().unwrap_or("1:1"), a.size.as_deref().unwrap_or("1K"))?),
     };
     let jobs = studio.enqueue(GenerateRequest {
-        prompt: a.prompt,
+        prompt: straight_quotes(&a.prompt),
         width: size.map(|s| s.0),
         height: size.map(|s| s.1),
         seed: a.seed,
@@ -332,7 +339,7 @@ async fn generate(studio: &Studio, a: GenerateArgs, patience: Duration) -> Resul
 
 async fn edit(studio: &Studio, a: EditArgs, patience: Duration) -> Result<Reply> {
     let jobs = studio.enqueue(GenerateRequest {
-        prompt: a.instruction,
+        prompt: straight_quotes(&a.instruction),
         seed: a.seed,
         count: Some(a.count.unwrap_or(1).clamp(1, 4)),
         parent_id: Some(library_image(studio, &a.image_id)?.id),
@@ -343,13 +350,57 @@ async fn edit(studio: &Studio, a: EditArgs, patience: Duration) -> Result<Reply>
     Ok(wait(studio, jobs.into_iter().map(|j| j.id).collect(), patience).await)
 }
 
+/// The library as a list, one line an image. With every whole prompt, forty
+/// images came to 50,000 characters, more than Bionic passes on to its model.
 fn list(studio: &Studio, a: ListArgs) -> Result<Reply> {
-    let images = studio.list_generations(a.limit.unwrap_or(20).clamp(1, 100), a.offset.unwrap_or(0))?;
-    let text = match images.is_empty() {
-        true => "No images here.".to_string(),
-        false => images.iter().map(|g| describe(g, true)).collect::<Vec<_>>().join("\n\n"),
+    let (limit, offset) = (a.limit.unwrap_or(20).clamp(1, 100), a.offset.unwrap_or(0));
+    let images = studio.list_generations(limit, offset)?;
+    let Some(first) = images.first() else {
+        return Ok(Reply { text: "No images here.".into(), ..Default::default() });
     };
-    Ok(Reply { text, ..Default::default() })
+    // Every library file is <id>.png in one folder, so the folder is said once.
+    let folder = Path::new(&first.path).parent().unwrap_or(Path::new("")).display();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let mut lines = vec![format!("Newest first. The file of an image is {folder}/<id>.png. get_image shows one with its whole prompt.")];
+    lines.extend(images.iter().map(|g| line(g, now)));
+    if images.len() as u32 == limit {
+        lines.push(format!("There may be more: list_images with offset {}.", offset + limit));
+    }
+    Ok(Reply { text: lines.join("\n"), ..Default::default() })
+}
+
+/// One image on one line: id, what it is, size, age and the start of its prompt.
+fn line(g: &Generation, now_ms: i64) -> String {
+    let resized = matches!(g.kind.as_str(), "upscale" | "resize");
+    let what = match (&g.parent_id, g.kind.as_str()) {
+        (_, "import") => "imported".to_string(),
+        (Some(parent), _) if resized => format!("resized from {parent}"),
+        (Some(parent), _) => format!("edit of {parent}"),
+        _ => "generated".to_string(),
+    };
+    let minutes = (now_ms - g.created_at).max(0) / 60_000;
+    let age = match minutes {
+        0 => "just now".to_string(),
+        1..=59 => format!("{minutes} min ago"),
+        60..=1439 => format!("{} h ago", minutes / 60),
+        _ => format!("{} d ago", minutes / 1440),
+    };
+    let mut text = format!("{} | {what} | {} x {} | {age}", g.id, g.width, g.height);
+    // A resized image carries a note, not a prompt of its own.
+    if !resized && !g.prompt.is_empty() {
+        let prompt = g.prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut: String = prompt.chars().take(100).collect();
+        text.push_str(&format!(" | {cut}{}", if cut.len() < prompt.len() { "…" } else { "" }));
+    }
+    text
+}
+
+/// Lettering may be given in curly quotes; the image models get straight ones.
+/// An assistant that writes its arguments as a JSON string (Bionic's
+/// call_mcp_tool) breaks that string with every straight quote it forgets to
+/// escape: 7 of 36 drawing calls in the sessions looked at never arrived here.
+fn straight_quotes(text: &str) -> String {
+    text.replace(['“', '”'], "\"")
 }
 
 fn library_image(studio: &Studio, id: &str) -> Result<Generation> {
@@ -488,5 +539,40 @@ mod tests {
         for (aspect, tier) in [("wide", "1K"), ("16x9", "1K"), ("0:1", "1K"), ("1:1", "8K")] {
             assert!(output_size(aspect, tier).is_err(), "{aspect} {tier}");
         }
+    }
+
+    #[test]
+    fn a_list_line_stays_short_and_lettering_gets_straight_quotes() {
+        let hour = 3_600_000;
+        let mut g = Generation {
+            id: "a1".into(),
+            created_at: 10 * hour,
+            kind: "generate".into(),
+            prompt: format!("A poster\nthat reads \"SALE\". {}", "Long. ".repeat(500)),
+            width: 832,
+            height: 1248,
+            seed: 1,
+            steps: 12,
+            model: "8bit".into(),
+            parent_id: None,
+            references: vec![],
+            path: "/library/a1.png".into(),
+            thumb: String::new(),
+            seconds: 30.0,
+            snapback: false,
+            favorite: false,
+        };
+        let listed = line(&g, 13 * hour);
+        assert!(listed.starts_with("a1 | generated | 832 x 1248 | 3 h ago | A poster that reads \"SALE\". Long."), "{listed}");
+        assert!(listed.ends_with('…') && listed.chars().count() < 150, "{listed}");
+
+        (g.kind, g.parent_id, g.prompt) = ("edit".into(), Some("b2".into()), "Make it blue".into());
+        assert_eq!(line(&g, 10 * hour + 120_000), "a1 | edit of b2 | 832 x 1248 | 2 min ago | Make it blue");
+        (g.kind, g.prompt) = ("resize".into(), "Resized to 2K".into());
+        assert_eq!(line(&g, 60 * hour), "a1 | resized from b2 | 832 x 1248 | 2 d ago");
+        (g.kind, g.parent_id, g.prompt) = ("import".into(), None, "vial.png".into());
+        assert_eq!(line(&g, 10 * hour), "a1 | imported | 832 x 1248 | just now | vial.png");
+
+        assert_eq!(straight_quotes("A sign that reads “OPEN”, it's lit"), "A sign that reads \"OPEN\", it's lit");
     }
 }

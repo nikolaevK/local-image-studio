@@ -144,7 +144,7 @@ and revisions for the other builds are in `crates/studio-core/src/models.rs`.
 ## Working on the code
 
 ```bash
-cargo test -p studio-core        # 22 unit and 13 end-to-end tests, placeholder engine, no model
+cargo test -p studio-core        # 23 unit and 13 end-to-end tests, placeholder engine, no model
 npm run build                    # strict TypeScript, then the production bundle
 npm run app:fake                 # the app with placeholder images: no engine, no model
 npx tauri build --bundles app    # target/release/bundle/macos/Local Studio.app
