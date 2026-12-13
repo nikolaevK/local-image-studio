@@ -262,6 +262,18 @@ Things to know:
   LM Studio nor Bionic running, `lms` starts LM Studio's background service.
 - **A picture started in the window is not covered.** The language model is unloaded only
   for a call the assistant makes.
+- **Every picture stays in the language model's memory.** Qwen4 reads a picture in squares
+  of 32 px, one token each, and keeps it for the rest of the session: a session here ran out
+  of memory (Metal "Insufficient Memory", the model's process at 56 GB) with 65 pictures in
+  it. So with `--take-turns` a preview is at most 896 px on the long side instead of 1024,
+  which is 532 tokens for a 2:3 page instead of 672, and `import_image` returns no picture
+  of a file the model named itself. Smaller previews were tried and cost lettering: of 42
+  lines of balloon lettering on three test pages the model read 40 at 1024 px, 38 at 896,
+  35 at 768 and 34 at 640. Two things in Bionic matter more. Its own `view_images` takes
+  `quality`: `high` sends the whole file (2,240 tokens for a 1280 x 1808 page), `medium`
+  800 px (about 450). And `/compact` in the message box replaces the session so far,
+  pictures included, with a summary the model writes (read in Bionic 1.2.6's code, not
+  run here).
 - **Bionic shows its model little of this server.** Its model reaches every MCP tool through
   one of Bionic's own, `call_mcp_tool(mcp_name, tool_name, params_json)`, and is given the
   tools' names and argument names; it reads a tool's description only if it asks for it, and

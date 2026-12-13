@@ -42,6 +42,18 @@ const LAUNCH_WAIT: Duration = Duration::from_secs(30);
 /// the megabyte some assistants' apps allow one tool result.
 const MAX_PREVIEWS: usize = 4;
 
+/// The long side of a preview in pixels: of one picture, and of each of several.
+const PREVIEW: (u32, u32) = (1024, 768);
+
+/// The same for an assistant that takes turns with the image model: a language model on
+/// this Mac, which keeps every picture it is shown in memory until its session ends or is
+/// compacted. Qwen4 35B reads a picture in squares of 32 px, one token each, so a 2:3
+/// page costs it 672 tokens at 1024 px, 532 at 896 and 384 at 768. Shown three test pages
+/// of balloon lettering 18 to 64 px high on a 2K page (2026-12-13), it read 40 of 42 lines
+/// at 1024 px, 38 at 896, 37 at 832, 35 at 768 and 34 at 640. 896 is the smallest size
+/// that lost one line more than the smallest lettering.
+const PREVIEW_TAKING_TURNS: (u32, u32) = (896, 768);
+
 #[derive(Clone)]
 pub struct Server {
     socket: PathBuf,
@@ -156,9 +168,11 @@ impl Server {
         };
         let mut text = reply.text;
         let mut content = Vec::new();
-        // One picture is sent at 1024 px, several at 768 px each.
-        let side = if reply.images.len() == 1 { 1024 } else { 768 };
-        for path in reply.images.iter().take(MAX_PREVIEWS) {
+        let (one, several) = if self.take_turns { PREVIEW_TAKING_TURNS } else { PREVIEW };
+        let side = if reply.images.len() == 1 { one } else { several };
+        // A model that takes turns named the file it imports, and is not shown it again.
+        let shown = if self.take_turns && tool == "import_image" { 0 } else { MAX_PREVIEWS };
+        for path in reply.images.iter().take(shown) {
             match imageops::preview_jpeg(Path::new(path), side) {
                 Ok(jpeg) => content.push(ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(jpeg), "image/jpeg")),
                 Err(e) => text.push_str(&format!("\nNo preview of {path}: {e}")),

@@ -465,11 +465,11 @@ use studio_core::remote::{self, Call};
 
 /// Connects a real MCP client to the MCP server, which reaches the app's side
 /// through `socket` as it does in the built app.
-async fn assistant(socket: PathBuf) -> RunningService<RoleClient, ()> {
+async fn assistant(socket: PathBuf, take_turns: bool) -> RunningService<RoleClient, ()> {
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
     let (read, write) = tokio::io::split(theirs);
     tokio::spawn(async move {
-        let _ = studio_core::mcp::serve(socket, None, false, read, write).await;
+        let _ = studio_core::mcp::serve(socket, None, take_turns, read, write).await;
     });
     ().serve(ours).await.expect("the MCP handshake")
 }
@@ -509,7 +509,7 @@ async fn an_assistant_generates_and_edits_through_mcp() {
     remote::serve(studio.clone(), &socket).unwrap();
     // A second copy of the app must not take the socket from the first.
     assert!(remote::serve(studio.clone(), &socket).is_err());
-    let client = assistant(socket).await;
+    let client = assistant(socket.clone(), false).await;
 
     let tools: Vec<String> = client.list_all_tools().await.unwrap().iter().map(|t| t.name.to_string()).collect();
     assert_eq!(tools.len(), 8, "{tools:?}");
@@ -624,6 +624,14 @@ async fn an_assistant_generates_and_edits_through_mcp() {
     assert_eq!(pictures(&one).len(), 1);
     assert!(text(&one).contains("Instruction: Make the cup glossy cobalt blue"));
 
+    // An assistant that takes turns is a language model on this Mac, which keeps every
+    // picture it is shown in memory: it gets a smaller one, and none of a file it named.
+    let local = assistant(socket, true).await;
+    let one = tool(&local, "get_image", serde_json::json!({ "image_id": children[0].id })).await;
+    assert_eq!(pictures(&one)[0].width(), 896, "{}", text(&one));
+    let again = tool(&local, "import_image", serde_json::json!({ "path": file })).await;
+    assert!(pictures(&again).is_empty() && text(&again).contains("Use this id in reference_image_ids"), "{}", text(&again));
+
     // What it gets wrong comes back as something it can read and correct.
     for (name, arguments, expected) in [
         ("generate_image", serde_json::json!({ "prompt": "a cup", "aspect_ratio": "wide" }), "aspect_ratio must look like"),
@@ -640,7 +648,7 @@ async fn an_assistant_generates_and_edits_through_mcp() {
         let result = tool(&client, name, arguments).await;
         assert!(text(&result).contains(expected), "{name}: {}", text(&result));
     }
-    assert_eq!(studio.list_generations(100, 0).unwrap().len(), 5, "the failed calls made nothing");
+    assert_eq!(studio.list_generations(100, 0).unwrap().len(), 6, "the failed calls made nothing");
 
     client.cancel().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -719,7 +727,7 @@ async fn the_models_take_turns_in_memory_when_asked() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_assistant_is_told_when_the_app_is_closed() {
     let nowhere = std::env::temp_dir().join(format!("local-studio-test-closed-{}.sock", std::process::id()));
-    let client = assistant(nowhere).await;
+    let client = assistant(nowhere, false).await;
     let result = tool(&client, "studio_status", serde_json::json!({})).await;
     assert_eq!(result.is_error, Some(true));
     assert!(text(&result).contains("Local Studio is not running"), "{}", text(&result));

@@ -185,7 +185,8 @@ Things to know before changing anything:
   (README, "With a language model that runs on this Mac") a call that draws unloads
   LM Studio's or Bionic's models through `~/.lmstudio/bin/lms` first, waits up to
   `remote::TURN_WAIT`, and unloads the image model before it answers; run without either
-  app open, `lms` starts LM Studio's background service. Adding the server to a person's
+  app open, `lms` starts LM Studio's background service. Its previews are smaller as well
+  (`PREVIEW_TAKING_TURNS` in `mcp.rs`, with the reading test the size came from). Adding the server to a person's
   Claude, Codex or Bionic configuration changes their setup: ask first.
 - **Download progress is read from the disk**, from the repo's `blobs` folder in the
   Hugging Face cache (`models::downloaded_bytes`). It depends on how huggingface_hub 1.33
