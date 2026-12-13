@@ -615,9 +615,15 @@ impl Studio {
         match (request.width, request.height) {
             (Some(w), Some(h)) => {
                 params::validate_size(w, h)?;
+                if w as u64 * h as u64 > build.max_area() {
+                    return Err(Error::Other(format!(
+                        "{w} x {h} is more than {} draws: its largest pictures are 2K, about 2048 x 2048. Choose a smaller size.",
+                        build.model
+                    )));
+                }
                 // References can be scaled down to fit in memory; a chosen
                 // output size cannot.
-                let needs = params::estimated_peak_gib(build.peak_gib as f64, true, (w, h), &[]);
+                let needs = build.estimated_peak_gib(true, (w, h), &[]);
                 if i.memory_limit_gib().is_some_and(|limit| needs > limit) {
                     return Err(Error::Other(format!(
                         "{w} x {h} needs about {needs:.0} GB of memory with the {} build, and this Mac has {} GB. Choose a smaller size.",
@@ -636,7 +642,7 @@ impl Studio {
                 request.height = Some(1024);
             }
         }
-        request.steps = Some(request.steps.unwrap_or(params::DEFAULT_STEPS).clamp(1, 50));
+        request.steps = request.steps.map(|steps| steps.clamp(1, 50));
         let count = request.count.unwrap_or(1).clamp(1, 8);
         let base_seed = request.seed.unwrap_or_else(random_seed);
         if base_seed > MAX_SEED {
@@ -652,7 +658,7 @@ impl Studio {
                 prompt: request.prompt.clone(),
                 status: JobStatus::Queued,
                 step: 0,
-                total: request.steps.unwrap_or(params::DEFAULT_STEPS),
+                total: request.steps.unwrap_or(build.steps),
                 error: None,
                 parent_id: request.parent_id.clone(),
                 created_at: now_ms(),
@@ -925,7 +931,11 @@ impl Inner {
 
     fn max_pixels(&self, editing: bool) -> Option<u64> {
         let build = self.active_build()?;
-        Some(params::max_pixels(build.peak_gib as f64, self.memory_limit_gib()?, editing))
+        // In low memory mode, which a job too large for the other one runs in.
+        let fits = params::max_pixels(self.memory_limit_gib()?, editing, |output, references| {
+            build.estimated_peak_gib(true, output, references)
+        });
+        Some(fits.min(build.max_area()))
     }
 
     fn emit_model(&self, build: &ModelBuild) {
@@ -1031,14 +1041,13 @@ impl Inner {
         let sizes: Vec<(u32, u32)> = actual.iter().map(|&size| params::cap_reference(size, output_area)).collect();
         let encoded: Vec<(u32, u32)> = sizes.iter().map(|&(w, h)| params::snap_reference(w, h)).collect();
         let limit = self.memory_limit_gib();
-        let peak = |low_memory: bool, references: &[(u32, u32)]| {
-            let output = chosen_size.or(references.first().copied()).unwrap_or((1024, 1024));
-            params::estimated_peak_gib(build.peak_gib as f64, low_memory, output, references)
-        };
+        let output = |references: &[(u32, u32)]| chosen_size.or(references.first().copied()).unwrap_or((1024, 1024));
+        let peak = |low_memory: bool, references: &[(u32, u32)]| build.estimated_peak_gib(low_memory, output(references), references);
         // A job too large to fit beside the text encoder runs in low memory
         // mode, whatever the setting says: a few seconds slower, not a Mac
-        // out of memory.
-        let low_memory = self.low_memory() || limit.is_some_and(|limit| peak(false, &encoded) > limit);
+        // out of memory. Qwen-Image-2.1 has no such mode.
+        let qwen = build.family == models::Family::Qwen21;
+        let low_memory = !qwen && (self.low_memory() || limit.is_some_and(|limit| peak(false, &encoded) > limit));
         self.update_job(id, |j| {
             j.status = JobStatus::Loading;
             j.started_at = Some(now_ms());
@@ -1052,9 +1061,15 @@ impl Inner {
         }
 
         // References over the model's token budget, or too large for this
-        // Mac's memory, are scaled down to fit (and with them an edit's output).
+        // Mac's memory, are scaled down to fit, and with them an edit's output,
+        // which is also kept to the largest picture the model draws. The
+        // budget is Ideogram's: Qwen-Image-2.1 reads every reference at about
+        // a megapixel itself.
         let fitted = params::fit_references(&sizes, |references| {
-            params::within_token_budget(references) && limit.map_or(true, |limit| peak(low_memory, references) <= limit)
+            let (w, h) = output(references);
+            (qwen || params::within_token_budget(references))
+                && w as u64 * h as u64 <= build.max_area()
+                && limit.map_or(true, |limit| peak(low_memory, references) <= limit)
         });
         let mut source_scaled = false;
         for (n, (path, (w, h))) in reference_paths.iter_mut().zip(fitted).enumerate() {
@@ -1072,7 +1087,9 @@ impl Inner {
         }
 
         let output = self.cfg.data_dir.join("library").join(format!("{id}.png"));
-        let steps = request.steps.unwrap_or(params::DEFAULT_STEPS);
+        // The build that runs the job sets the default, not the one that was
+        // active when the job was queued.
+        let steps = request.steps.unwrap_or(build.steps);
         // A region edit keeps the rest of the image by construction.
         let want_snapback = parent.is_some() && region.is_none() && request.snapback.unwrap_or(true);
         let engine_job = EngineJob {

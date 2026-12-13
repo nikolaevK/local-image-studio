@@ -166,7 +166,7 @@ export default function App() {
             )}
             <button className="model-chip" onClick={() => setView("models")}>
               <span className={activeModel ? "dot ok" : "dot warn"} />
-              {activeModel ? `Ideogram 4.6 Dev · ${activeModel.label}` : "No model"}
+              {activeModel ? `${activeModel.model} · ${activeModel.label}` : "No model"}
             </button>
           </div>
         </header>
@@ -198,6 +198,7 @@ export default function App() {
             onImported={(g) => setGenerations((prev) => [g, ...prev])}
             maxPixels={status.max_pixels}
             maxEditPixels={status.max_edit_pixels}
+            referenceMeter={activeModel?.family !== "qwen21"}
             say={say}
           />
         ) : null}

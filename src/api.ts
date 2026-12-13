@@ -109,10 +109,11 @@ function mockApi(): Api {
     max_edit_pixels: 2112 * 2112,
     data_dir: "/mock",
     models: [
-      { id: "8bit", label: "8-bit", repo: "OsaurusAI/Ideogram-4.6-dev-mflux-8bit", download_gb: 18.8, peak_gib: 18.75, min_ram_gb: 36, note: "Closest to full precision. Best default when it fits.", installed: true, downloading: false, progress: 1, error: null, fits: true },
-      { id: "6bit", label: "6-bit", repo: "OsaurusAI/Ideogram-4.6-dev-mflux-6bit", download_gb: 14.8, peak_gib: 16.59, min_ram_gb: 32, note: "Balanced size and fidelity.", installed: false, downloading: false, progress: 0, error: null, fits: true },
-      { id: "4bit", label: "4-bit", repo: "OsaurusAI/Ideogram-4.6-dev-mflux-4bit", download_gb: 10.7, peak_gib: 14.43, min_ram_gb: 24, note: "Smallest. Drifts furthest from the reference output.", installed: false, downloading: false, progress: 0, error: null, fits: true },
-      { id: "bf16", label: "BF16 (full precision)", repo: "ideogram-ai/Ideogram-4.6-dev", download_gb: 35, peak_gib: 31.81, min_ram_gb: 64, note: "Official weights. Gated: accept the license on Hugging Face first. Untested with this app.", installed: false, downloading: false, progress: 0, error: null, fits: true },
+      { id: "8bit", family: "ideogram46", model: "Ideogram 4.6 Dev", license: "Ideogram 4.6 Non-Commercial Model Agreement", label: "8-bit", repo: "OsaurusAI/Ideogram-4.6-dev-mflux-8bit", download_gb: 18.8, peak_gib: 18.75, min_ram_gb: 36, note: "Closest to full precision. Best default when it fits.", installed: true, downloading: false, progress: 1, error: null, fits: true },
+      { id: "6bit", family: "ideogram46", model: "Ideogram 4.6 Dev", license: "Ideogram 4.6 Non-Commercial Model Agreement", label: "6-bit", repo: "OsaurusAI/Ideogram-4.6-dev-mflux-6bit", download_gb: 14.8, peak_gib: 16.59, min_ram_gb: 32, note: "Balanced size and fidelity.", installed: false, downloading: false, progress: 0, error: null, fits: true },
+      { id: "4bit", family: "ideogram46", model: "Ideogram 4.6 Dev", license: "Ideogram 4.6 Non-Commercial Model Agreement", label: "4-bit", repo: "OsaurusAI/Ideogram-4.6-dev-mflux-4bit", download_gb: 10.7, peak_gib: 14.43, min_ram_gb: 24, note: "Smallest. Drifts furthest from the reference output.", installed: false, downloading: false, progress: 0, error: null, fits: true },
+      { id: "bf16", family: "ideogram46", model: "Ideogram 4.6 Dev", license: "Ideogram 4.6 Non-Commercial Model Agreement", label: "BF16 (full precision)", repo: "ideogram-ai/Ideogram-4.6-dev", download_gb: 35, peak_gib: 31.81, min_ram_gb: 64, note: "Official weights. Gated: accept the license on Hugging Face first. Untested with this app.", installed: false, downloading: false, progress: 0, error: null, fits: true },
+      { id: "qwen21-turbo", family: "qwen21", model: "Qwen-Image-2.1", license: "Qwen Research License", label: "Turbo, 8-bit", repo: "Qwen/Qwen-Image-2.1-Turbo", download_gb: 32.5, peak_gib: 27, min_ram_gb: 48, note: "The fast version: 8 steps.", installed: false, downloading: false, progress: 0, error: null, fits: true },
     ],
   };
 

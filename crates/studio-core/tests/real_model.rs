@@ -276,10 +276,16 @@ async fn the_editing_tools_on_a_photograph() {
 async fn generate_edit_and_cancel_with_the_real_model() {
     let (studio, events, status) = start("real").await;
 
-    // A size this Mac cannot hold is refused before it reaches the engine.
+    // The build under test sets the number of steps: 12 for Ideogram, 8 for
+    // Qwen-Image-2.1 Turbo, 40 for the full Qwen-Image-2.1.
+    let build_steps = studio_core::models::build(status.active_model.as_deref().unwrap()).unwrap().steps;
+
+    // A size this Mac cannot hold, or the model does not draw, is refused
+    // before it reaches the engine.
     if status.max_pixels.is_some_and(|max| max < 4096 * 4096) {
         let refused = studio.enqueue(GenerateRequest { prompt: "x".into(), width: Some(4096), height: Some(4096), ..Default::default() });
-        assert!(refused.unwrap_err().to_string().contains("memory"));
+        let message = refused.unwrap_err().to_string();
+        assert!(message.contains("memory") || message.contains("largest pictures"), "{message}");
     }
 
     // Text to image.
@@ -298,7 +304,7 @@ async fn generate_edit_and_cancel_with_the_real_model() {
     finish(&events, &studio, &job, "text to image").await;
     let first = studio.generation(&job).unwrap().unwrap();
     println!("generated {} x {} in {:.0?} ({:.1} s in the engine): {}", first.width, first.height, started.elapsed(), first.seconds, first.path);
-    assert_eq!((first.width, first.height, first.seed, first.steps), (1024, 1024, 7, 12));
+    assert_eq!((first.width, first.height, first.seed, first.steps), (1024, 1024, 7, build_steps));
     assert!(PathBuf::from(&first.thumb).is_file());
     // Every sampling step was reported, in order.
     let steps: Vec<u32> = events
@@ -310,7 +316,7 @@ async fn generate_edit_and_cancel_with_the_real_model() {
             _ => None,
         })
         .collect();
-    assert_eq!(steps, (1..=12).collect::<Vec<u32>>());
+    assert_eq!(steps, (1..=build_steps).collect::<Vec<u32>>());
     // A real picture, not a flat or noisy frame: many distinct colours, and
     // neighbouring pixels mostly alike.
     let image = image::open(&first.path).unwrap().to_rgb8();

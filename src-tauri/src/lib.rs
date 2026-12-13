@@ -135,7 +135,9 @@ pub fn run() {
             .and_then(|exe| exe.ancestors().nth(3).map(PathBuf::from))
             .filter(|bundle| bundle.extension().is_some_and(|e| e == "app"));
         let socket = data_dir.join(studio_core::remote::SOCKET_NAME);
-        if let Err(e) = tauri::async_runtime::block_on(studio_core::mcp::run(socket, app)) {
+        // For an assistant that is a language model on this Mac (LM Studio, Bionic).
+        let take_turns = std::env::args().any(|arg| arg == "--take-turns");
+        if let Err(e) = tauri::async_runtime::block_on(studio_core::mcp::run(socket, app, take_turns)) {
             eprintln!("local-studio --mcp: {e}");
             std::process::exit(1);
         }

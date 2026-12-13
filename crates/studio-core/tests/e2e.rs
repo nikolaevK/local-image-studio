@@ -145,6 +145,48 @@ async fn generate_then_edit_with_snapback() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Qwen-Image-2.1 beside Ideogram: each build is downloaded and chosen on its
+/// own, and a job that names no steps gets those of the build that runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_takes_its_steps_from_the_build_that_runs_it() {
+    let (studio, events, dir) = start("families");
+    install_model(&studio, &events).await;
+    let s = studio.clone();
+    off_runtime(move || s.download_model("qwen21-turbo")).unwrap();
+    wait_for(&events, "the second model", |ev| {
+        ev.iter().any(|e| matches!(e, Event::Model { id, installed: true, downloading: false, .. } if id == "qwen21-turbo"))
+    })
+    .await;
+
+    // Downloading another build does not change the one in use.
+    let status = studio.status();
+    assert_eq!(status.active_model.as_deref(), Some("8bit"));
+    let installed: Vec<_> = status.models.iter().filter(|m| m.installed).map(|m| (m.build.model, m.build.label)).collect();
+    assert_eq!(installed, [("Ideogram 4.6 Dev", "8-bit"), ("Qwen-Image-2.1", "Turbo, 8-bit")]);
+
+    let make = |steps: Option<u32>| {
+        let job = studio.enqueue(GenerateRequest { prompt: "a cup".into(), width: Some(512), height: Some(384), steps, ..Default::default() });
+        job.unwrap().remove(0)
+    };
+    let ideogram = make(None);
+    assert_eq!(ideogram.total, 12);
+    wait_for(&events, "the Ideogram image", |ev| job_status(ev, &ideogram.id) == Some(JobStatus::Done)).await;
+
+    studio.set_active_model("qwen21-turbo").unwrap();
+    let (qwen, asked) = (make(None), make(Some(4)));
+    assert_eq!((qwen.total, asked.total), (8, 4));
+    wait_for(&events, "the Qwen images", |ev| job_status(ev, &asked.id) == Some(JobStatus::Done)).await;
+
+    let library = studio.list_generations(10, 0).unwrap();
+    let made = |id: &str| library.iter().find(|g| g.id == id).map(|g| (g.model.clone(), g.steps)).unwrap();
+    assert_eq!(made(&ideogram.id), ("8bit".to_string(), 12));
+    assert_eq!(made(&qwen.id), ("qwen21-turbo".to_string(), 8));
+    assert_eq!(made(&asked.id), ("qwen21-turbo".to_string(), 4));
+
+    studio.unload_model().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_running_and_queued_jobs() {
     let (studio, events, dir) = start("cancel");
@@ -427,7 +469,7 @@ async fn assistant(socket: PathBuf) -> RunningService<RoleClient, ()> {
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
     let (read, write) = tokio::io::split(theirs);
     tokio::spawn(async move {
-        let _ = studio_core::mcp::serve(socket, None, read, write).await;
+        let _ = studio_core::mcp::serve(socket, None, false, read, write).await;
     });
     ().serve(ours).await.expect("the MCP handshake")
 }
@@ -604,7 +646,7 @@ async fn a_slow_image_is_collected_with_a_second_call() {
     let (studio, events, dir) = start("mcp-wait");
     install_model(&studio, &events).await;
 
-    let call = Call { tool: "generate_image".into(), arguments: serde_json::json!({ "prompt": "a cup", "count": 2 }) };
+    let call = Call { tool: "generate_image".into(), arguments: serde_json::json!({ "prompt": "a cup", "count": 2 }), take_turns: false };
     let early = remote::call_within(&studio, call, Duration::from_millis(50)).await;
     assert!(!early.is_error && early.images.is_empty(), "{}", early.text);
     assert!(early.text.contains("Not finished yet. Call wait_for_images with job_ids ["), "{}", early.text);
@@ -612,11 +654,57 @@ async fn a_slow_image_is_collected_with_a_second_call() {
     assert_eq!(ids.len(), 2);
     assert!(ids.iter().all(|id| early.text.contains(id.as_str())), "{}", early.text);
 
-    let call = Call { tool: "wait_for_images".into(), arguments: serde_json::json!({ "job_ids": ids }) };
+    let call = Call { tool: "wait_for_images".into(), arguments: serde_json::json!({ "job_ids": ids }), take_turns: false };
     let later = remote::call_within(&studio, call, Duration::from_secs(30)).await;
     assert!(!later.is_error && !later.text.contains("Not finished"), "{}", later.text);
     assert_eq!(later.images.len(), 2);
     assert!(later.images.iter().all(|path| PathBuf::from(path).is_file()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A language model that LM Studio or Bionic runs on the same Mac does not fit
+/// in memory beside the image model. Asked to take turns, a call that draws has
+/// that model unloaded first, waits for its picture past the usual limit, and
+/// leaves no image model in memory behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_models_take_turns_in_memory_when_asked() {
+    use std::os::unix::fs::PermissionsExt;
+    let (studio, events, dir) = start("mcp-turns");
+    install_model(&studio, &events).await;
+    // A stand-in for LM Studio's `lms` tool that notes how it was called.
+    let (lms, calls) = (dir.join("lms"), dir.join("lms-calls"));
+    std::fs::write(&lms, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", calls.display())).unwrap();
+    std::fs::set_permissions(&lms, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("LOCAL_STUDIO_LMS", &lms);
+    // The image model is in memory for as long as its worker process lives.
+    let workers = || {
+        let found = std::process::Command::new("pgrep").arg("-f").arg(dir.join("worker.py")).output().unwrap();
+        String::from_utf8_lossy(&found.stdout).lines().count()
+    };
+    let draw = |take_turns| Call { tool: "generate_image".into(), arguments: serde_json::json!({ "prompt": "a cup" }), take_turns };
+
+    let reply = remote::call_within(&studio, draw(false), Duration::from_secs(30)).await;
+    assert!(!reply.is_error && reply.images.len() == 1, "{}", reply.text);
+    assert!(!calls.exists(), "an ordinary call leaves the language model alone");
+    assert_eq!(workers(), 1, "and keeps the image model loaded for the next picture");
+
+    let reply = remote::call_within(&studio, draw(true), Duration::from_millis(50)).await;
+    assert!(!reply.is_error && reply.images.len() == 1, "{}", reply.text);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "unload --all\n");
+    for _ in 0..100 {
+        if workers() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(workers(), 0, "the image model has left memory");
+
+    // A call that draws nothing unloads nothing.
+    let list = Call { tool: "list_images".into(), arguments: serde_json::json!({}), take_turns: true };
+    let reply = remote::call_within(&studio, list, Duration::from_millis(50)).await;
+    assert!(!reply.is_error, "{}", reply.text);
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "unload --all\n");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -644,7 +732,7 @@ async fn the_server_also_answers_without_a_handshake() {
     let (ours, theirs) = tokio::io::duplex(64 * 1024);
     let (read, write) = tokio::io::split(theirs);
     tokio::spawn(async move {
-        let _ = studio_core::mcp::serve(socket, None, read, write).await;
+        let _ = studio_core::mcp::serve(socket, None, false, read, write).await;
     });
     let (read, mut write) = tokio::io::split(ours);
     let mut lines = BufReader::new(read).lines();

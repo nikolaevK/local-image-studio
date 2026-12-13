@@ -215,7 +215,7 @@ export default function StudioView(p: Props) {
 
       <div className="composer">
         {p.references.length > 0 && (
-          <ReferenceChips api={api} references={p.references} first={1} outputArea={w * h} onRemove={(r) => p.setReferences((prev) => prev.filter((x) => x.id !== r.id))} />
+          <ReferenceChips api={api} references={p.references} first={1} outputArea={w * h} meter={status.models.find((m) => m.id === status.active_model)?.family !== "qwen21"} onRemove={(r) => p.setReferences((prev) => prev.filter((x) => x.id !== r.id))} />
         )}
         <textarea
           value={prompt}
@@ -263,8 +263,10 @@ export default function StudioView(p: Props) {
  * Attached reference images as numbered chips, with the meter of the model's
  * token budget. `first` is the number the first chip has in a prompt: 1, or 2
  * in the editor, where the image being edited is image 1 and costs `image` tokens.
+ * Only Ideogram has such a budget (`meter`): Qwen-Image-2.1 reads every
+ * reference at about a megapixel, whatever its size.
  */
-export function ReferenceChips(p: { api: Api; references: Generation[]; first: number; outputArea: number; image?: Generation; onRemove: (g: Generation) => void }) {
+export function ReferenceChips(p: { api: Api; references: Generation[]; first: number; outputArea: number; meter: boolean; image?: Generation; onRemove: (g: Generation) => void }) {
   const cost = (r: Generation) => referenceTokens(...capReference(r.width, r.height, p.outputArea));
   const tokens = p.references.reduce((sum, r) => sum + cost(r), p.image ? cost(p.image) : 0);
   const overBudget = tokens > REF_TOKEN_BUDGET;
@@ -277,12 +279,14 @@ export function ReferenceChips(p: { api: Api; references: Generation[]; first: n
           <button className="ref-x" onClick={() => p.onRemove(r)} aria-label="Remove reference">×</button>
         </div>
       ))}
+      {p.meter && (
       <div className="ref-meter" title="The model accepts 20,480 reference tokens in total (one per 32×32 px)">
         <div className="bar thin"><div className={overBudget ? "bar-fill warn" : "bar-fill"} style={{ width: `${Math.min(100, (tokens / REF_TOKEN_BUDGET) * 100)}%` }} /></div>
         <span className={overBudget ? "warn-text" : "muted"}>
           {tokens.toLocaleString()} / {REF_TOKEN_BUDGET.toLocaleString()} reference tokens{overBudget ? " · will be scaled down to fit" : ""}
         </span>
       </div>
+      )}
     </div>
   );
 }

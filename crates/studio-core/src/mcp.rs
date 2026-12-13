@@ -23,7 +23,7 @@ use tokio::net::UnixStream;
 
 /// What the assistant is told once, when it connects. The model draws what a
 /// prompt says and no more, so most of this is about writing the prompt.
-const INSTRUCTIONS: &str = r#"Local Studio makes and edits images on this Mac with the Ideogram 4.6 Dev model. Every image lands in the app's library, where the person sees it too.
+const INSTRUCTIONS: &str = r#"Local Studio makes and edits images on this Mac with the model the person chose in the app, Ideogram 4.6 Dev or Qwen-Image-2.1 (studio_status says which). Every image lands in the app's library, where the person sees it too.
 
 Writing the prompt is your job. The model draws what the prompt describes and does not expand a brief: "make an ad for this vial" returns a picture of the vial. Describe the finished picture instead: the subject, the setting, the composition, the light, the style and, for a design, the layout, the colours and the lettering. Put every piece of text the picture should show in "double quotes". Three to six sentences is a good length.
 
@@ -47,22 +47,24 @@ pub struct Server {
     socket: PathBuf,
     /// The app bundle to open when nothing answers on the socket.
     app: Option<PathBuf>,
+    /// `--take-turns`: passed on with every call, see `remote::Call`.
+    take_turns: bool,
     tool_router: ToolRouter<Self>,
 }
 
 /// Serves MCP on stdin and stdout until the assistant's app closes them.
-pub async fn run(socket: PathBuf, app: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub async fn run(socket: PathBuf, app: Option<PathBuf>, take_turns: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (stdin, stdout) = rmcp::transport::stdio();
-    serve(socket, app, stdin, stdout).await
+    serve(socket, app, take_turns, stdin, stdout).await
 }
 
 /// Serves MCP on any pair of streams. The tests use an in-memory pair.
-pub async fn serve<R, W>(socket: PathBuf, app: Option<PathBuf>, read: R, write: W) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+pub async fn serve<R, W>(socket: PathBuf, app: Option<PathBuf>, take_turns: bool, read: R, write: W) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     R: AsyncRead + Send + Unpin + 'static,
     W: AsyncWrite + Send + Unpin + 'static,
 {
-    let server = Server { socket, app, tool_router: Server::tool_router() };
+    let server = Server { socket, app, take_turns, tool_router: Server::tool_router() };
     server.serve((read, write)).await?.waiting().await?;
     Ok(())
 }
@@ -147,7 +149,7 @@ impl Server {
     /// Passes one tool call to the app and turns its reply into an MCP result.
     /// Whatever goes wrong comes back as a result the assistant can read.
     async fn forward(&self, tool: &str, arguments: impl serde::Serialize) -> CallToolResult {
-        let call = Call { tool: tool.to_string(), arguments: serde_json::to_value(arguments).unwrap_or_default() };
+        let call = Call { tool: tool.to_string(), arguments: serde_json::to_value(arguments).unwrap_or_default(), take_turns: self.take_turns };
         let reply = match self.ask(&call).await {
             Ok(reply) => reply,
             Err(message) => Reply::error(message),

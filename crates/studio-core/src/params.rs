@@ -9,7 +9,6 @@ pub const MAX_ASPECT: f64 = 6.0;
 /// Reference images are snapped to this grid; one token per 32 x 32 px.
 pub const REF_STEP: u32 = 32;
 pub const REF_TOKEN_BUDGET: u64 = 20_480;
-pub const DEFAULT_STEPS: u32 = 12;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum ParamError {
@@ -196,13 +195,36 @@ pub fn estimated_peak_gib(peak_1k_gib: f64, low_memory: bool, output: (u32, u32)
     }
 }
 
-/// The largest area, in pixels, whose estimated peak stays within `limit_gib`
-/// in low memory mode: of a new image, or with `editing` of an image edited at
-/// its own size.
-pub fn max_pixels(peak_1k_gib: f64, limit_gib: f64, editing: bool) -> u64 {
+/// Estimated peak memory of one image with Qwen-Image-2.1, in GiB, from the
+/// build's peak at 1024 x 1024 and the number of reference images. Their sizes
+/// do not count: the engine reads every reference at about a megapixel.
+///
+/// Measurements of the Turbo checkpoint, quantized to 8 bits as the worker
+/// loads it, on an M5 Max with mflux 0.24 (MLX's peak, in GiB; the loaded
+/// model is 16.55 of it once it has read a picture, 15.57 before):
+///   new image      23.4 at 1024 x 1024,  23.8 at 1344 x 768,  24.7 at 1536 x 1536 and
+///                  25.6 at 2048 x 2048 (the last two measured 23.7 and 24.6 before
+///                  the model had read a picture, and are given here 1.0 higher)
+///   references     23.4 with one or two,  24.7 with three,  29.6 with five,
+///                  32.2 with six (all at 1024 x 1024)
+///   both           25.6 for 2048 x 2048 with one,  33.7 with six
+/// Above the loaded model that is a floor of about 6.6 that the picture's size
+/// adds 0.75 a megapixel to, and from the third reference on 2.6 a reference
+/// instead of the floor (the keys and values the model keeps for each one).
+/// Nothing above 2048 x 2048 was measured: `ModelBuild::max_area` ends there.
+pub fn qwen21_peak_gib(peak_1k_gib: f64, output: (u32, u32), references: usize) -> f64 {
+    let megapixels = output.0 as f64 * output.1 as f64 / (1024.0 * 1024.0);
+    let loaded = peak_1k_gib - 7.35;
+    loaded + 6.6_f64.max(2.6 * references as f64) + 0.75 * megapixels
+}
+
+/// The largest area, in pixels, whose estimated peak stays within `limit_gib`:
+/// of a new image, or with `editing` of an image edited at its own size.
+/// `peak_gib` estimates one image from its size and its references' sizes.
+pub fn max_pixels(limit_gib: f64, editing: bool, peak_gib: impl Fn((u32, u32), &[(u32, u32)]) -> f64) -> u64 {
     let fits = |side: u32| {
         let references: &[(u32, u32)] = if editing { &[(side, side)] } else { &[] };
-        estimated_peak_gib(peak_1k_gib, true, (side, side), references) <= limit_gib
+        peak_gib((side, side), references) <= limit_gib
     };
     let largest = (SIDE_MIN..=4096).step_by(REF_STEP as usize).take_while(|&side| fits(side)).last();
     largest.map_or(0, |side| side as u64 * side as u64)
@@ -386,6 +408,9 @@ mod tests {
 
         // A 64 GB Mac with the 8-bit build: 2K fits, also to edit; 4K does not.
         let limit = 64.0 * MEMORY_SHARE;
+        let max_pixels = |peak_1k: f64, limit: f64, editing: bool| {
+            super::max_pixels(limit, editing, |output, references| estimated_peak_gib(peak_1k, true, output, references))
+        };
         assert!(max_pixels(18.75, limit, false) >= 2048 * 2048);
         assert!(max_pixels(18.75, limit, true) >= 2048 * 2048);
         assert!(max_pixels(18.75, limit, false) < 3072 * 3072);
@@ -394,5 +419,26 @@ mod tests {
         assert!(max_pixels(14.43, 24.0 * MEMORY_SHARE, true) >= 1024 * 1024);
         // Too little memory for anything.
         assert_eq!(max_pixels(18.75, 8.0, false), 0);
+    }
+
+    #[test]
+    fn qwen21_estimates_cover_what_was_measured() {
+        // Output size, reference images, measured peak in GiB (see qwen21_peak_gib).
+        let measured = [
+            ((1024, 1024), 0, 23.4),
+            ((1344, 768), 0, 23.8),
+            ((1536, 1536), 0, 24.7),
+            ((2048, 2048), 0, 25.6),
+            ((1024, 1024), 2, 23.4),
+            ((1024, 1024), 3, 24.7),
+            ((1024, 1024), 5, 29.6),
+            ((1024, 1024), 6, 32.2),
+            ((2048, 2048), 1, 25.6),
+            ((2048, 2048), 6, 33.7),
+        ];
+        for (output, references, peak) in measured {
+            let estimate = qwen21_peak_gib(23.9, output, references);
+            assert!((0.0..1.6).contains(&(estimate - peak)), "{output:?} with {references}: {estimate:.2} for {peak}");
+        }
     }
 }

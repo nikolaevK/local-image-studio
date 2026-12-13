@@ -26,6 +26,8 @@ interface Props {
   maxPixels: number | null;
   /** Largest image in pixels this Mac can edit at full size. null: no limit. */
   maxEditPixels: number | null;
+  /** Whether the active model has a reference token budget to show. */
+  referenceMeter: boolean;
   say: (kind: "ok" | "error", text: string) => void;
 }
 
@@ -363,6 +365,7 @@ export default function Editor(p: Props) {
               references={references}
               first={2}
               outputArea={selecting ? 1024 * 1024 : g.width * g.height}
+              meter={p.referenceMeter}
               image={g}
               onRemove={(r) => p.setReferences((prev) => prev.filter((x) => x.id !== r.id))}
             />

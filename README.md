@@ -1,7 +1,7 @@
 # Local Studio
 
-A Mac desktop app for running **Ideogram 4.6 Dev** locally: an LM Studio style model
-manager plus a create and edit studio. No node graph.
+A Mac desktop app for running **Ideogram 4.6 Dev** locally, and **Qwen-Image-2.1** beside
+it: an LM Studio style model manager plus a create and edit studio. No node graph.
 
 - **Shell:** Tauri 2 (Rust) with a React + TypeScript interface
 - **Core:** `crates/studio-core` (Rust): validation, job queue, engine client, snapback, SQLite library
@@ -65,11 +65,11 @@ To try the interface without a model: `npm run app:fake` (placeholder images, sa
 | Use from an assistant (Claude Desktop, Claude Code, Codex) over MCP | Built. See "Use it from Claude or ChatGPT" below |
 | Upscale 2x for small text | Built. Resamples the picture (nothing in it changes), so text fixed afterwards keeps twice the pixels |
 | Before / after compare slider, edit chain strip, branches, other versions of the same step | Built |
-| Reference images with a live token meter; automatic scale-down to the 20,480 token budget | Built. Chips are numbered the way a prompt refers to them ("image 1", "image 2"). A reference is read at the size of the picture being made (at least a megapixel), which is what makes this fast |
+| Reference images with a live token meter; automatic scale-down to the 20,480 token budget (Ideogram; Qwen-Image-2.1 has no such budget) | Built. Chips are numbered the way a prompt refers to them ("image 1", "image 2"). A reference is read at the size of the picture being made (at least a megapixel), which is what makes this fast |
 | Reference images for an edit: **＋ Reference** in the editor attaches library images or files | Built. The image being edited is "image 1", the attached ones "image 2", "image 3"…, up to five. They work with a whole-image edit and with a selected part, and stay attached from one step of an edit chain to the next until the editor is closed |
 | Job queue with step progress and cancel | Built. Cancel takes about 0.2 s; the next job reloads the model (about 3 s) |
 | Library: favorites, delete, show in Finder, full recipe per image | Built. The gallery sets pictures of any shape in rows that fill the window, uncropped and in order (`src/justify.ts`); the star on a tile marks a favorite without opening it |
-| Model manager: RAM fit, pinned and verified download with progress, switch build, low memory mode, unload | Built |
+| Model manager: RAM fit, pinned and verified download with progress, switch build, low memory mode, unload | Built. Builds are grouped by model: Ideogram 4.6 Dev and Qwen-Image-2.1 (see "Qwen-Image-2.1" below) |
 | Drag image files onto the window to import them as references | Built. With the editor open they are attached to the edit. Imports apply the camera's rotation and flatten transparency onto white |
 
 Not built: expanding a picture beyond its edges while keeping every existing pixel (padding
@@ -230,6 +230,39 @@ Things to know:
 - **Nothing listens on the network.** The socket is a file, `assistant.sock` in the data
   folder, open to this user account only.
 
+### With a language model that runs on this Mac
+
+Bionic, LM Studio's agent app, can run the assistant itself on the Mac. A large language
+model and the image model then want the same memory: Qwen4 35B (35.6 GB loaded) and the
+8-bit build's 20 to 36 GB do not fit in 64 GB together. Started with a second argument,
+`local-studio --mcp --take-turns`, the server makes them take turns:
+
+1. Before a call that draws (`generate_image`, `edit_image`, `change_shape`, and
+   `wait_for_images` while a job is unfinished), every model LM Studio or Bionic holds is
+   unloaded with LM Studio's command line tool, `~/.lmstudio/bin/lms unload --all`.
+2. The call waits for its pictures however long they take, up to 30 minutes, instead of
+   answering after 40 seconds: an early answer would bring the language model back while
+   the picture is still being drawn.
+3. The image model is unloaded before the answer goes back.
+4. Bionic loads its model again by itself when it reads the answer.
+
+In Bionic: Settings, MCP, **Add custom MCP**, "On this computer". The command is the path
+of `local-studio` inside the app. Under "Show advanced options" add two arguments, `--mcp`
+and `--take-turns`, and set the request timeout to 2100 seconds: Bionic's default of 60
+ends a call before a second image is done.
+
+Things to know:
+
+- **Each turn costs time.** The image model is loaded again for every call that draws, and
+  the language model for every answer. LM Studio drops a model's prompt cache when it
+  unloads it, so the language model also reads the conversation again from the start.
+- **A chat in LM Studio itself does not survive it.** In LM Studio 0.4.31 the reply ended
+  when its model was unloaded, and the model was not loaded again. Bionic 1.2.6 carried on.
+- **Not for an assistant in the cloud.** There is nothing to unload, and with neither
+  LM Studio nor Bionic running, `lms` starts LM Studio's background service.
+- **A picture started in the window is not covered.** The language model is unloaded only
+  for a call the assistant makes.
+
 ## Changing shape and size
 
 **Change shape** in the editor, and `change_shape` for an assistant, make a version of an image
@@ -248,6 +281,54 @@ Two other ways were tried on the real model and lost. Padding the picture to the
 and asking the model to fill the padding leaves the padding as it was, grey or blurred. And
 an instruction that does not ask for the frame to be filled gave a 9:16 picture with the wide
 layout in a band across the middle and dark fades above and below.
+
+## Qwen-Image-2.1
+
+A second model beside Ideogram 4.6 Dev, chosen on the Models page like any other build. It
+runs on the same engine: the pinned mflux commit already carries it, so engine setup installs
+nothing new. Both builds come from the model's publisher, the `Qwen` organisation on Hugging Face.
+
+| Build | Repo | Download | Steps | New 1K image | 1K edit | New 2K image |
+| --- | --- | --- | --- | --- | --- | --- |
+| Turbo, 8-bit | `Qwen/Qwen-Image-2.1-Turbo` | 32.5 GB | 8 | about 15 s | about 20 s | about 90 s |
+| 8-bit | `Qwen/Qwen-Image-2.1` | 33.1 GB | 40 | about 70 s | about 80 s | not run |
+
+Times are from an M5 Max with 64 GB. What is different from Ideogram:
+
+- **The repos hold full-precision weights.** The worker quantizes them to 8 bits as it loads
+  them, every time; with the files in the system's cache that makes the first image about 3 s
+  slower than the next. Loaded, the model takes 16.6 GB.
+- **One loaded model draws new pictures and edits**: mflux's `QwenImage21Edit`, which draws
+  from text alone as well.
+- **Sizes: 1K and 2K.** The model's own sizes end at about four megapixels (2048 x 2048,
+  2400 x 1792), so 4K is refused whatever the Mac's memory. The model draws on a 32 px grid
+  and the app's sizes sit on a 16 px one: for a chosen size the worker draws the next size up
+  and crops the centre; an edit that follows its source is drawn at the nearest grid size and
+  resampled to the source's.
+- **References.** The image being edited and up to five more, as with Ideogram. The model
+  reads each at about a megapixel whatever its size, so there is no token budget and the
+  meter is not shown; memory grows with their number instead, by about 2.6 GB each from the
+  third on.
+- **Memory** (`qwen21_peak_gib` in `params.rs`, with the measurements it is fitted to): 22 to
+  24 GB for a 1K image or edit, 26 GB at 2K, 30 GB with five references, 34 GB for a 2K image
+  from six. There is no low memory mode. The builds are offered from 36 GB of memory, where a
+  1K edit is estimated at 23.9 of the 25.2 GB the app allows itself; that was not run on such a Mac.
+- **Snapback** is the engine's pass here too (`diff_snapback` is Ideogram's open-source code
+  and does not depend on the model), run in the worker when an edit keeps its source's size.
+- **An edit never starts from the noise its source was made from.** Given the seed its first
+  reference had been generated with, at the same size, the model returned a harshly
+  over-sharpened picture (fine-detail contrast 10 to 29, half the pixels moved by more than
+  15 levels of 255) every time. So with references the worker derives the noise from the seed
+  and the first reference's content: the same seed with the same pictures still repeats a
+  result, and the same edits then came out at the source's sharpness.
+- **Editing a part, Change shape and the assistant's tools** run the same code and the same
+  prompts as with Ideogram. `studio_status` names the model in use, and each result names its build.
+- **Download.** The same kinds of file as for Ideogram, plus the small config files of the
+  model's processor and scheduler (`QWEN21_PATTERNS` in the worker): 16 files for Turbo, 25
+  for the full model, each hashed against the pinned revision.
+- **License.** The Qwen Research License: non-commercial, which it defines as "for research
+  or evaluation purposes only". Commercial use needs a separate licence from the publisher.
+  The Models page says so under the model's name.
 
 ## What has and has not been verified
 
@@ -348,6 +429,18 @@ Verified on 2026-12-10 and 2026-12-11 on an Apple M5 Max with 64 GB, macOS 27.2,
   full prompt of its own, made three 4:5 variations with the vial as reference, looked at
   them and started a 2K render of one.
 
+  *A language model on the same Mac.* Bionic 1.2.6 with Qwen4 35B A3B (MLX, 4-bit,
+  35.6 GB loaded) on a 64 GB M5 Max, connected to a test build started with
+  `--mcp --take-turns`, the 8-bit build. Asked in a chat for one 1K picture, Qwen wrote the
+  prompt and called `generate_image`; 33 s passed from Qwen being unloaded to Bionic
+  loading it again, 28 of them drawing, and Qwen then described the picture it was shown.
+  Asked for three 1K variations in one call, it got all three back in that call after 93 s
+  and compared them. Then the same with the build from this repo: one 1K picture, 32 s from
+  unload to reload, 28 of them drawing, and Qwen described it. Which models were loaded was
+  sampled every 2 to 3 s through all three: no sample had both. Not run this way: an edit,
+  a 2K image, references, a call that outlasts the 30 minutes, and a job started in the
+  window at the same time.
+
   *Change shape.* Through `change_shape`: a 4:3 coffee advert as 1:1 and as 9:16, a 4:5
   advert as 16:9 and as 9:16, a square product photograph as 16:9. Each filled its frame and
   kept every word (headline, subline, button, label); in one 9:16 the headline runs slightly
@@ -366,11 +459,47 @@ Verified on 2026-12-10 and 2026-12-11 on an Apple M5 Max with 64 GB, macOS 27.2,
   and the model drew one of its own inside the selection. The same selection without a
   reference came back clean (one run, 46 s). The instruction was put into the box by the
   test build, since text could not be typed into its window from outside.
-- **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 20 unit tests
-  and 11 end-to-end tests that drive the real worker process, protocol, queue, SQLite store,
+- **Qwen-Image-2.1** (2026-12-12 and 13, the same Mac, both builds).
+  - *The files.* Both repos downloaded with the app's own download command: 16 files (Turbo)
+    and 25 (full model), every hash equal to the one the pinned revision names. A separate
+    check read each safetensors file's header (1,285 tensors a repo, nothing but a header and
+    tensor data in any file) and compared every file's name in the cache with the Hub's
+    listing for the revision; the Hub's own scan marks every file safe.
+  - *The worker, called directly, with Turbo:* the measurements under `qwen21_peak_gib` in
+    `params.rs`, at sizes from 912 x 1136 to 2048 x 2048 and with one to six references; an
+    edit that keeps its source's size lands on the source to the pixel (best match at no
+    shift for 1024 x 1024, within 2 px for a size off the model's grid). Lettering asked for
+    in quotes was right in four of the five pictures looked at for it (a shop sign at 1K, a
+    jetty sign at 1536 px and, from the app, the same at 1K and a bakery sign at 2K); a small
+    jetty sign in one 1K picture came out garbled. With the full model: two new pictures,
+    one edit and one picture from two references, at 1K.
+  - *In the window of a test build:* the Models page (the model's own group with its license
+    line, Download on both cards finding the files and hashing them, Use this build from
+    Ideogram to Turbo to the full model and back, the chip at the top right); Generate with
+    step progress, 8 of 8; Select a part, then Remove, on a sign (2.5% of the picture's pixels
+    changed, all inside the selection, no trace of the red rectangle); a reference chip
+    without the token meter, and with it again once Ideogram was the active build.
+  - *Through the assistant's tools, against that build:* `studio_status` naming the model;
+    new pictures at 1K, 4:5 and 2K (2368 x 1776, 90 s); an edit given its source's own seed
+    (clean, where the same request to the worker before the fix was not); an edit with a
+    second image as reference; Change shape to 16:9; a 4K request refused with the reason;
+    one new picture and one edit with the full model (65 s and 79 s); and, with Ideogram
+    active again in the same build, a poster and an edit with a reference.
+  - *`tests/real_model.rs`* (`generate_edit_and_cancel_with_the_real_model`) with
+    `IDEOGRAM_STUDIO_BUILD=qwen21-turbo` and again with `8bit`: every step reported in order,
+    snapback leaving 74% and 73% of the pixels as they were, cancel in 0.2 s and 0.4 s, the
+    next job on a fresh worker.
+
+  What went wrong, and how it stands: the over-sharpened same-seed edits described under
+  "Qwen-Image-2.1" (fixed in the worker, and the pictures from before the fix are in the
+  measurements); text typed into the test build's window from outside arrived cut short, so
+  the window's own Generate ran on the two words that did arrive and the fuller prompts went
+  through the assistant's tools.
+- **Everything else, against the placeholder engine.** `cargo test -p studio-core`: 22 unit tests
+  and 13 end-to-end tests that drive the real worker process, protocol, queue, SQLite store,
   snapback, part edits, upscale, cancel, Change shape, and the MCP server through the
   official Rust client (with and without the handshake, an image collected by a second
-  call, the app closed). On a Mac whose `python3` has no Pillow, point
+  call, the app closed, the models taking turns with a stand-in for `lms`). On a Mac whose `python3` has no Pillow, point
   `IDEOGRAM_STUDIO_PYTHON` at the engine's Python as above.
 - `cargo check` of the Tauri shell, `npm run build` (strict TypeScript), `npx tauri build --bundles app`.
 
@@ -397,7 +526,10 @@ a job to low memory mode when that is what makes it fit, scales an edit's source
 that is not enough, and refuses a chosen size that cannot fit. On this Mac that allows images
 up to about 2816 x 2816 and full-size edits up to about 2112 x 2112.
 
-**Not verified:** a file dropped on the window while the editor is open, and **From a
+**Not verified:** with Qwen-Image-2.1: any Mac with less than 64 GB (the 36 GB floor is the
+estimate's, not a run), the full model above 1K, Paint a part, Change text, Sharpen and
+Upscale, more than one try of an edit, a job cancelled from the window, and a call from
+Bionic or Claude with `--take-turns` (the tools were called with a test client, without it); a file dropped on the window while the editor is open, and **From a
 file…** in the editor's reference list (the list of library images is what was used; the
 file button was pressed in the browser preview, which has no engine); more than one
 reference attached to an edit; a tool call from Claude Desktop (version 19.9903 started the server from
@@ -462,9 +594,11 @@ no dependency on its siblings' internals, so splitting later is mechanical.
   upload. They are safetensors and JSON only, which hold data and no code, and the tokenizer
   matches the one in Ideogram's official repo. After a download the worker re-hashes every
   file against the hash the revision names; a mismatch removes the file and fails the download.
+  The two Qwen-Image-2.1 builds are the publisher's own uploads (`Qwen/…`), at full
+  precision, with the same pinning and the same hash check.
 - **Safety filters.** Ideogram's reference code can call a hosted moderation service; this
-  engine has none. The license's Acceptable Use Policy applies to what you make, and keeping
-  to it is on you.
+  engine has none, for either model. Each model's license terms apply to what you make, and
+  keeping to them is on you.
 - **Cancel** stops the worker process (mflux has no cooperative cancel). The next job reloads the model.
   The worker also stops by itself within a second if the app quits or crashes.
 - **Memory.** The worker decodes images in strips and caps MLX's buffer cache at 2 GiB. Both
@@ -472,9 +606,10 @@ no dependency on its siblings' internals, so splitting later is mechanical.
   for one 1536 x 1536 image from 41 GB to 28 GB.
 - **Rust snapback** follows the idea of Ideogram's pass (blurred difference, threshold, feather)
   but is not a port: it has no shade matching.
-- **License.** The model weights use the Ideogram 4.6 Non-Commercial Model Agreement
-  (commercial use only under US$1M annual revenue, client revenue included). Check the terms
-  before using outputs commercially.
+- **License.** The Ideogram weights use the Ideogram 4.6 Non-Commercial Model Agreement
+  (commercial use only under US$1M annual revenue, client revenue included); the
+  Qwen-Image-2.1 weights use the Qwen Research License (research and evaluation only).
+  Check the terms before using outputs commercially.
 - **Environment variables:** `IDEOGRAM_STUDIO_FAKE=1` (placeholder engine),
   `IDEOGRAM_STUDIO_PYTHON` (use a different Python), `IDEOGRAM_STUDIO_MFLUX` (a different mflux),
   `HF_HOME` / `HF_HUB_CACHE` (weights location).

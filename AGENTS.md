@@ -7,7 +7,8 @@ what has been verified and what has not.
 ## What this is
 
 A Mac desktop app (Tauri 2: Rust and React) that runs the Ideogram 4.6 Dev image model on the
-Mac itself, through mflux on Apple MLX. Apple Silicon only. Nothing is shipped prebuilt: the
+Mac itself, through mflux on Apple MLX, and Qwen-Image-2.1 beside it (README,
+"Qwen-Image-2.1"). Apple Silicon only. Nothing is shipped prebuilt: the
 app is built from this source, then sets up its own Python environment ("the engine") and
 downloads the model weights from Hugging Face. Both of those are buttons in the app.
 
@@ -15,7 +16,8 @@ downloads the model weights from Hugging Face. Both of those are buttons in the 
 
 Needs: Apple Silicon, 24 GB of memory or more (36 GB for the recommended 8-bit build), and
 about 25 GB of free disk for the 8-bit build (weights 18.8 GB, engine about 2.5 GB with its
-package cache, the build and the Rust toolchain about 2 GB).
+package cache, the build and the Rust toolchain about 2 GB). The two Qwen-Image-2.1 builds
+are optional: 36 GB of memory, and 32.5 GB (Turbo) or 33.1 GB of disk each.
 
 ### 1. Tools
 
@@ -93,6 +95,7 @@ for snapshot in "$HOME"/.cache/huggingface/hub/models--*Ideogram-4.6*/snapshots/
   "$APP/venv/bin/python3" "$APP/worker.py" --verify "$snapshot"
 done
 # -> {"event": "verified", ... "verified_files": 23} for the 8-bit build (21 for 6-bit, 19 for 4-bit)
+# Qwen-Image-2.1 is under models--Qwen--Qwen-Image-2.1*: 16 files for Turbo, 25 for the full model
 
 ls "$APP/library"
 # -> one PNG per generated image
@@ -134,14 +137,14 @@ and revisions for the other builds are in `crates/studio-core/src/models.rs`.
 | Download: "Hugging Face refused the download" | Only the BF16 build is gated. The person opens the repo page, accepts the license themselves, then runs `"$APP/venv/bin/hf" auth login`. Do not accept a license or enter a token for them. |
 | Download stopped (the app was quit, the network dropped) | Press **Download** again. Files that finished are kept; files that were in flight start over. |
 | "… does not match its expected hash and has been removed" | A file arrived damaged. Press **Download** again. |
-| A size button (2K, 4K) is disabled | The app estimates each job's peak memory and keeps it under 70% of the Mac's. 4K is estimated at about 147 GiB and is disabled on every current Mac. |
+| A size button (2K, 4K) is disabled | The app estimates each job's peak memory and keeps it under 70% of the Mac's. 4K is estimated at about 147 GiB and is disabled on every current Mac. With Qwen-Image-2.1, 4K is disabled whatever the memory: the model's sizes end at 2K. |
 | A job fails | The error is on the job's tile; the engine's own output is under Models, "Show engine log". |
 | A fresh start is wanted | Quit the app, then remove the data folder and the model's folder in the Hugging Face cache. The data folder holds the person's images: ask before removing it. |
 
 ## Working on the code
 
 ```bash
-cargo test -p studio-core        # 20 unit and 11 end-to-end tests, placeholder engine, no model
+cargo test -p studio-core        # 22 unit and 13 end-to-end tests, placeholder engine, no model
 npm run build                    # strict TypeScript, then the production bundle
 npm run app:fake                 # the app with placeholder images: no engine, no model
 npx tauri build --bundles app    # target/release/bundle/macos/Local Studio.app
@@ -156,7 +159,7 @@ IDEOGRAM_STUDIO_PYTHON="$HOME/Library/Application Support/com.localstudio.deskto
 
 `tests/real_model.rs` runs the same flows against the real model (README, "What has and has
 not been verified"). It is not run by default: it needs the engine and the weights, and
-takes minutes.
+takes minutes. `IDEOGRAM_STUDIO_BUILD` picks the build it runs, for example `qwen21-turbo`.
 
 Things to know before changing anything:
 
@@ -164,7 +167,13 @@ Things to know before changing anything:
   `crates/studio-core/src/studio.rs`, repeated in `scripts/setup.sh`), every engine package
   with its hash (`worker/engine-requirements.txt`) and each model's revision
   (`crates/studio-core/src/models.rs`) fix exactly what gets installed and run. Move one
-  only after reading what changed upstream, and say so in the commit.
+  only after reading what changed upstream, and say so in the commit. For Qwen-Image-2.1 the
+  worker uses the engine's `QwenImage21Edit` class, its `ModelConfig.qwen_image_21` and
+  `qwen_image_21_turbo`, and `diff_snapback`, as they are at the pinned commit, and tells the
+  two checkpoints apart by `sample_sigmas` in the snapshot's `model_index.json`.
+- **A model's memory estimate is fitted to measurements** (`estimated_peak_gib` and
+  `qwen21_peak_gib` in `params.rs`, each with the numbers it came from). A change to how the
+  worker loads or runs a model needs them measured again, not adjusted by eye.
 - **`worker/worker.py` and `worker/engine-requirements.txt` are compiled into the binary**
   and written to the data folder when the app starts. A change to either needs a rebuild.
 - **An assistant can drive the app** (README, "Use it from Claude or ChatGPT"). The running
@@ -172,8 +181,12 @@ Things to know before changing anything:
   MCP server (`mcp.rs`) an assistant's app starts, and it forwards each tool call to that
   socket. The tool descriptions, the argument descriptions (doc comments in `remote.rs`) and
   `INSTRUCTIONS` are what the assistant reads: changing a word there changes how it prompts.
-  `remote::WAIT` is 40 s because Codex gives a tool call 60 s. Adding the server to a
-  person's Claude or Codex configuration changes their setup: ask first.
+  `remote::WAIT` is 40 s because Codex gives a tool call 60 s. With `--take-turns`
+  (README, "With a language model that runs on this Mac") a call that draws unloads
+  LM Studio's or Bionic's models through `~/.lmstudio/bin/lms` first, waits up to
+  `remote::TURN_WAIT`, and unloads the image model before it answers; run without either
+  app open, `lms` starts LM Studio's background service. Adding the server to a person's
+  Claude, Codex or Bionic configuration changes their setup: ask first.
 - **Download progress is read from the disk**, from the repo's `blobs` folder in the
   Hugging Face cache (`models::downloaded_bytes`). It depends on how huggingface_hub 1.33
   lays out a download; check it again if that package's pin moves.

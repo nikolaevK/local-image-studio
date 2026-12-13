@@ -29,11 +29,22 @@ pub const SOCKET_NAME: &str = "assistant.sock";
 /// default), so a long job is collected with `wait_for_images` instead.
 const WAIT: Duration = Duration::from_secs(40);
 
+/// How long a call waits when the models take turns (see `run`). The language
+/// model is out of memory for the wait, so "not finished yet" would only bring
+/// it back while the picture is still being drawn. Four 2K images take about
+/// 20 minutes.
+const TURN_WAIT: Duration = Duration::from_secs(30 * 60);
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Call {
     pub tool: String,
     #[serde(default)]
     pub arguments: serde_json::Value,
+    /// Set by `local-studio --mcp --take-turns`: the assistant is a language
+    /// model that LM Studio or Bionic runs on this Mac, and the two models do
+    /// not fit in memory together.
+    #[serde(default)]
+    pub take_turns: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -195,7 +206,45 @@ pub async fn call_within(studio: &Studio, request: Call, patience: Duration) -> 
     run(studio, request, patience).await.unwrap_or_else(|e| Reply::error(e.to_string()))
 }
 
+/// Carries out a call, with the models taking turns in memory when it asks for
+/// that and draws: the language model is unloaded first, the call waits for its
+/// pictures however long they take, and the image model is unloaded before the
+/// answer goes back. The assistant's app loads its model again by itself when
+/// it reads the answer (Bionic 1.2.6 does; a chat in LM Studio 0.4.31 does not).
 async fn run(studio: &Studio, request: Call, patience: Duration) -> Result<Reply> {
+    let idle = || studio.list_jobs().iter().all(|j| finished(j.status));
+    let draws = match request.tool.as_str() {
+        "generate_image" | "edit_image" | "change_shape" => true,
+        "wait_for_images" => !idle(),
+        _ => false,
+    };
+    if !(request.take_turns && draws) {
+        return answer(studio, request, patience).await;
+    }
+    free_language_models().await?;
+    let reply = answer(studio, request, TURN_WAIT).await;
+    // Not while the person has a job of their own running in the window.
+    if idle() {
+        studio.unload_model().await?;
+    }
+    reply
+}
+
+/// Unloads every model LM Studio or Bionic holds, with LM Studio's command line
+/// tool: whichever of the two apps is running answers it.
+async fn free_language_models() -> Result<()> {
+    let lms = std::env::var_os("LOCAL_STUDIO_LMS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".lmstudio/bin/lms"));
+    let failed = |why: String| Error::Other(format!("The language model could not be unloaded to make room ({}): {why}", lms.display()));
+    let done = tokio::process::Command::new(&lms).args(["unload", "--all"]).output().await.map_err(|e| failed(e.to_string()))?;
+    match done.status.success() {
+        true => Ok(()),
+        false => Err(failed(String::from_utf8_lossy(&done.stderr).trim().to_string())),
+    }
+}
+
+async fn answer(studio: &Studio, request: Call, patience: Duration) -> Result<Reply> {
     fn args<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> Result<T> {
         serde_json::from_value(value).map_err(|e| Error::Other(format!("Arguments not understood: {e}")))
     }
@@ -250,7 +299,7 @@ fn status(studio: &Studio) -> String {
             false => "Engine: not set up. The person does this in the app: Models, then \"Set up engine\".".to_string(),
         },
         match model {
-            Some(m) => format!("Model: Ideogram 4.6 Dev, {} build.", m.build.label),
+            Some(m) => format!("Model: {}, {} build.", m.build.model, m.build.label),
             None => "Model: none downloaded. The person does this in the app: Models, then Download.".to_string(),
         },
         format!("This Mac: {} GB of memory. Sizes that fit: {}.", s.ram_gb, sizes.join(", ")),

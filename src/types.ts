@@ -38,6 +38,10 @@ export type Reshaped = { type: "queued"; jobs: JobState[] } | { type: "resized";
 
 export interface ModelStatus {
   id: string;
+  family: "ideogram46" | "qwen21";
+  /** The model's name ("Ideogram 4.6 Dev", "Qwen-Image-2.1"); `label` names the build of it. */
+  model: string;
+  license: string;
   label: string;
   repo: string;
   download_gb: number;

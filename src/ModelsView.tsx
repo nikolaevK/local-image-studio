@@ -72,7 +72,7 @@ export default function ModelsView({ api, status, setupLog, onChanged, say }: Pr
           </pre>
         )}
         <div className="row">
-          <label className="check" title="Loads the text encoder only while a prompt is encoded. Slower per image, far lower peak memory.">
+          <label className="check" title="Loads the text encoder only while a prompt is encoded. Slower per image, far lower peak memory. Ideogram builds only.">
             <input type="checkbox" checked={status.low_memory} onChange={(e) => run(() => api.setLowMemory(e.target.checked))} />
             Low memory mode
           </label>
@@ -90,8 +90,16 @@ export default function ModelsView({ api, status, setupLog, onChanged, say }: Pr
         {showLog && <pre className="log">{engineLog || "The engine has not written anything yet."}</pre>}
       </section>
 
+      {[...new Set(status.models.map((m) => m.model))].map((model) => {
+        const builds = status.models.filter((m) => m.model === model);
+        return (
+      <section key={model} className="model-group">
+        <div>
+          <h3>{model}</h3>
+          <p className="muted small-text">Licensed under the {builds[0].license}. Check its terms before commercial use.</p>
+        </div>
       <div className="cards">
-        {status.models.map((m) => {
+        {builds.map((m) => {
           const active = status.active_model === m.id;
           const recommended = status.recommended_model === m.id;
           return (
@@ -128,8 +136,11 @@ export default function ModelsView({ api, status, setupLog, onChanged, say }: Pr
           );
         })}
       </div>
+      </section>
+        );
+      })}
       <p className="muted small-text foot">
-        Weights are stored in the Hugging Face cache (<code>~/.cache/huggingface</code>) and are licensed under the Ideogram 4.6 Non-Commercial Model Agreement. Check its terms before commercial use.
+        Weights are stored in the Hugging Face cache (<code>~/.cache/huggingface</code>).
       </p>
     </div>
   );

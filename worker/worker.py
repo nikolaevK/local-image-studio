@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Local Studio engine worker.
 
-Runs Ideogram 4.6 Dev through mflux (Apple MLX) and talks to the Rust core
-over JSON lines: commands arrive on stdin, events leave on stdout. Everything
+Runs Ideogram 4.6 Dev or Qwen-Image-2.1 through mflux (Apple MLX) and talks to
+the Rust core over JSON lines: commands arrive on stdin, events leave on stdout. Everything
 else a library prints is sent to stderr, where the Rust side keeps a log tail
 for error messages.
 
@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 import traceback
+import zlib
 
 # Reserve the real stdout for the protocol; route stray prints to stderr.
 _proto = os.fdopen(os.dup(1), "w", buffering=1)
@@ -110,20 +111,65 @@ def report_steps(on_step):
         mx.compile = real_compile
 
 
+def qwen21_config(folder):
+    """mflux's config for a Qwen-Image-2.1 checkpoint folder; None for another model.
+
+    Both official checkpoints name the same pipeline in model_index.json. The
+    Turbo one also keeps its eight sigma values there.
+    """
+    try:
+        with open(os.path.join(folder, "model_index.json")) as fh:
+            index = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if index.get("_class_name") != "QwenImage21Pipeline":
+        return None
+    from mflux.models.common.config import ModelConfig
+
+    return ModelConfig.qwen_image_21_turbo() if "sample_sigmas" in index else ModelConfig.qwen_image_21()
+
+
+class StepReporter:
+    """Reports sampling steps for a model that runs mflux's callbacks (Qwen-Image-2.1)."""
+
+    on_step = None
+
+    def call_before_loop(self, **_):
+        self.on_step()  # step 1 starts
+
+    def call_in_loop(self, t, config, **_):
+        if t + 1 < config.num_inference_steps:
+            self.on_step()  # step t + 1 is done, the next one starts
+
+
 class MfluxEngine:
     def __init__(self):
         self.model = None
         self.model_id = None
+        self.steps = None  # set while a Qwen-Image-2.1 model is loaded
 
     def load(self, model_id, low_memory):
-        from mflux.models.ideogram4_6 import Ideogram46
-
-        kwargs = {}
-        params = inspect.signature(Ideogram46.__init__).parameters
-        if "low_memory" in params:
-            kwargs["low_memory"] = bool(low_memory)
         self.model = None  # free the previous model before loading another
-        self.model = Ideogram46(model_id, **kwargs)
+        self.steps = None
+        qwen21 = qwen21_config(model_id)
+        if qwen21 is not None:
+            from mflux.models.qwen21.variants.edit.qwen_image_21_edit import QwenImage21Edit
+
+            # This pipeline draws from text alone as well, so one loaded model
+            # makes new pictures and edits. It is quantized to 8 bits as it
+            # loads: at full precision it peaks at about 46 GB. There is no
+            # low memory mode for it.
+            self.model = QwenImage21Edit(quantize=8, model_path=model_id, model_config=qwen21)
+            self.steps = StepReporter()
+            self.model.callbacks.register(self.steps)
+        else:
+            from mflux.models.ideogram4_6 import Ideogram46
+
+            kwargs = {}
+            params = inspect.signature(Ideogram46.__init__).parameters
+            if "low_memory" in params:
+                kwargs["low_memory"] = bool(low_memory)
+            self.model = Ideogram46(model_id, **kwargs)
         self.model_id = model_id
         # Two memory settings that leave the picture as it was (measured: no
         # pixel moves by more than 3 levels of 255). Decoding in strips avoids
@@ -142,6 +188,7 @@ class MfluxEngine:
     def unload(self):
         self.model = None
         self.model_id = None
+        self.steps = None
         try:
             import gc
 
@@ -157,6 +204,8 @@ class MfluxEngine:
 
         if self.model is None:
             raise RuntimeError("no model loaded")
+        if self.steps is not None:
+            return self.generate_qwen21(job, on_step)
         params = inspect.signature(self.model.generate_image).parameters
         accepts_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
@@ -189,6 +238,65 @@ class MfluxEngine:
         image = getattr(result, "image", result)  # mflux GeneratedImage or a PIL image
         image.save(job["output"])
         return image.size, snapback_applied
+
+    def generate_qwen21(self, job, on_step):
+        from PIL import Image
+
+        refs = job.get("reference_images") or []
+        # The model draws on a 32 px grid, and the app's sizes are on a 16 px one.
+        chosen = follow = None
+        if job.get("width") and job.get("height"):
+            # A chosen size is drawn one grid step larger where it has to be,
+            # and the surplus (at most 16 px a side) is cropped off.
+            chosen = (int(job["width"]), int(job["height"]))
+            width, height = (-(-side // 32) * 32 for side in chosen)
+        elif refs:
+            # An edit that follows its source is drawn at the nearest size on
+            # the grid and resampled to the source's own size (under 2 percent),
+            # so that the two line up pixel for pixel.
+            with Image.open(refs[0]) as first:
+                follow = first.size
+            width, height = (max(32, int(side / 32 + 0.5) * 32) for side in follow)
+        else:
+            width = height = 1024
+        seed = int(job["seed"])
+        if refs:
+            # Drawn from the very noise its first reference was made from (the
+            # same seed at the same size), a picture comes out harshly
+            # over-sharpened: measured, fine-detail contrast 10 -> 29. So with
+            # references the noise depends on the first one's content as well.
+            # The same seed and the same pictures still give the same result.
+            with open(refs[0], "rb") as fh:
+                seed = (seed + zlib.crc32(fh.read())) % (1 << 32)
+        self.steps.on_step = on_step
+        result = self.model.generate_image(
+            seed=seed,
+            prompt=job["prompt"],
+            num_inference_steps=int(job["steps"]),
+            width=width,
+            height=height,
+            image_paths=refs,
+        )
+        image = result.image
+        if image.mode == "RGBA":
+            # The model draws an alpha channel; the library holds opaque pictures.
+            image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
+        image = image.convert("RGB")
+        if chosen and image.size != chosen:
+            left, top = (image.width - chosen[0]) // 2, (image.height - chosen[1]) // 2
+            image = image.crop((left, top, left + chosen[0], top + chosen[1]))
+        if follow and image.size != follow:
+            image = image.resize(follow, Image.Resampling.LANCZOS)
+        # The same snapback pass an Ideogram edit gets inside mflux: it works
+        # on the two pictures, whatever model drew the edit.
+        snapback = bool(follow and job.get("snapback"))
+        if snapback:
+            from mflux.models.ideogram4_6.snapback import diff_snapback
+
+            with Image.open(refs[0]) as source:
+                image = diff_snapback(image, source)
+        image.save(job["output"])
+        return image.size, snapback
 
 
 # --------------------------------------------------------------------------- #
@@ -260,6 +368,8 @@ DOWNLOAD_PATTERNS = [
     "LICENSE*",
     "NOTICE*",
 ]
+# Qwen-Image-2.1 keeps its tokenizer under processor/ and reads a scheduler config.
+QWEN21_PATTERNS = ["processor/*.json", "processor/*.txt", "processor/*.jinja", "scheduler/*.json"]
 
 
 def verify_snapshot(path):
@@ -316,7 +426,8 @@ def oneshot_download(repo, revision):
     try:
         from huggingface_hub import snapshot_download
 
-        path = snapshot_download(repo_id=repo, revision=revision, allow_patterns=DOWNLOAD_PATTERNS)
+        patterns = DOWNLOAD_PATTERNS + (QWEN21_PATTERNS if repo.startswith("Qwen/Qwen-Image-2.1") else [])
+        path = snapshot_download(repo_id=repo, revision=revision, allow_patterns=patterns)
         files = verify_snapshot(path)
         emit(event="downloaded", repo=repo, path=path, verified_files=files)
         return 0
